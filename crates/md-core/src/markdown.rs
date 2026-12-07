@@ -11,10 +11,39 @@ use crate::ast::{Align, Block, Inline, ListItem, inlines_text};
 
 /// 解析 Markdown 文本为块级结构。
 pub fn parse(markdown: &str) -> Vec<Block> {
+    parse_with_lines(markdown).0
+}
+
+/// 解析 Markdown，并返回每个块在源码中的**起始行号**（1-based），与块一一对应。
+///
+/// 用途是"源码 ↔ 预览"按行同步滚动（参考 VNote 的 `data-source-line` + `NodeLineMapper`）：
+/// 渲染侧每个块都知道自己从第几行开始，就能把"编辑器视口顶部行号"换算成预览的像素位置，
+/// 比按滚动比例联动准得多——图片、代码块、表格高度不均匀时按比例必然错位。
+pub fn parse_with_lines(markdown: &str) -> (Vec<Block>, Vec<usize>) {
     let opts = options();
     let arena = Arena::new();
     let root = parse_document(&arena, markdown, &opts);
-    blocks_of(root)
+    let mut blocks = Vec::new();
+    let mut lines = Vec::new();
+    for node in root.children() {
+        let line = node.data.borrow().sourcepos.start.line;
+        match block_of(node) {
+            Some(block) => {
+                blocks.push(block);
+                lines.push(line.max(1));
+            }
+            None => {
+                // 解析不出块（例如只有空白）也要占位，保证 lines 与 blocks 同步
+            }
+        }
+    }
+    // 行号必须单调不减，二分查找才成立
+    for index in 1..lines.len() {
+        if lines[index] < lines[index - 1] {
+            lines[index] = lines[index - 1];
+        }
+    }
+    (blocks, lines)
 }
 
 fn options() -> Options<'static> {

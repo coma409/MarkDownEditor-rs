@@ -33,6 +33,11 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     markdown::parse(markdown)
 }
 
+/// 解析并返回每个块的源码起始行（1-based，与块一一对应）。
+pub fn parse_with_lines(markdown: &str) -> (Vec<Block>, Vec<usize>) {
+    markdown::parse_with_lines(markdown)
+}
+
 /// 解析并导出为自包含 HTML（便捷入口）。
 pub fn to_html(markdown: &str, title: &str) -> String {
     html::render_markdown(markdown, title)
@@ -102,5 +107,31 @@ mod fingerprint_tests {
         let c = parse("$a^2$\n");
         let d = parse("$a^3$\n");
         assert_ne!(c[0].fingerprint(), d[0].fingerprint());
+    }
+}
+
+#[cfg(test)]
+mod source_line_tests {
+    use super::parse_with_lines;
+
+    #[test]
+    fn records_start_line_of_each_block() {
+        let md = "# 标题\n\n第一段\n\n```rust\nlet x = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n";
+        let (blocks, lines) = parse_with_lines(md);
+        assert_eq!(blocks.len(), lines.len(), "行号必须与块一一对应");
+        assert_eq!(lines[0], 1, "标题在第 1 行");
+        assert_eq!(lines[1], 3, "第一段在第 3 行");
+        assert_eq!(lines[2], 5, "代码块在第 5 行");
+        assert_eq!(lines[3], 9, "表格在第 9 行");
+    }
+
+    #[test]
+    fn lines_are_monotonic_for_binary_search() {
+        let md = "a\n\nb\n\n- x\n- y\n\n> q\n";
+        let (_, lines) = parse_with_lines(md);
+        for index in 1..lines.len() {
+            assert!(lines[index] >= lines[index - 1], "行号必须单调不减");
+        }
+        assert!(lines.iter().all(|line| *line >= 1));
     }
 }

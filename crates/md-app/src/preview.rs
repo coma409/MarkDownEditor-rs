@@ -144,6 +144,40 @@ impl LayoutCache {
         self.dirty = false;
     }
 
+    /// 按**源码行号**查预览里的 y 偏移（参考 VNote `NodeLineMapper.getViewYOfLine`）。
+    ///
+    /// 二分找"起始行 <= 目标行"的最后一个块，取其内容 y。这样图片/代码块/表格高度不均时
+    /// 也不会像按比例联动那样累积错位。
+    pub fn y_of_line(&mut self, lines: &[usize], line: usize) -> Option<f32> {
+        // 高度刚被测量更新过就必须先重算偏移表，否则会拿"估算时代"的旧 y 去落位
+        if self.dirty {
+            self.reindex();
+        }
+        if lines.is_empty() || self.offsets.len() < 2 {
+            return None;
+        }
+        let count = lines.len().min(self.heights.len());
+        if count == 0 {
+            return None;
+        }
+        if line <= lines[0] {
+            return Some(0.0);
+        }
+        // 最后一个 lines[index] <= line
+        let mut low = 0usize;
+        let mut high = count;
+        while low < high {
+            let mid = (low + high) / 2;
+            if lines[mid] <= line {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let index = low.saturating_sub(1).min(count - 1);
+        Some(self.offsets[index])
+    }
+
     /// 二分查第一个 `offset >= target` 的块序号。
     fn block_at(&self, target: f32) -> usize {
         let mut low = 0usize;

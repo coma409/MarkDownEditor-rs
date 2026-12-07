@@ -15,6 +15,8 @@ pub struct Tab {
     pub id: u64,
     pub doc: Document,
     pub blocks: Vec<Block>,
+    /// 每个块的源码起始行（1-based，与 blocks 一一对应）——按行同步滚动用
+    pub block_lines: Vec<usize>,
     /// 正文变了但还没重新解析（自动渲染关闭、或防抖等待中）
     pub needs_parse: bool,
     /// 内容版本号：一旦重新解析就自增，预览据此判断高度缓存是否失效
@@ -38,16 +40,17 @@ pub struct Tab {
 
 impl Tab {
     fn new(id: u64, doc: Document, parse_now: bool) -> Self {
-        let blocks = if parse_now {
-            md_core::parse(&doc.text)
+        let (blocks, block_lines) = if parse_now {
+            md_core::parse_with_lines(&doc.text)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let title_buffer = doc.title.clone();
         Self {
             id,
             doc,
             blocks,
+            block_lines,
             needs_parse: false,
             revision: 1,
             layout: preview::LayoutCache::default(),
@@ -82,50 +85,74 @@ enum Action {
 }
 
 /// 滚动同步状态（沿用旧版"按比例联动"的思路）。
+/// 源码 ↔ 预览的同步滚动。
+///
+/// 参考 VNote（`markdownviewwindow2.cpp` 的 `syncEditorPositionToPreview` +
+/// `nodelinemapper.js` 的 `getViewYOfLine`）：**按源码行号定位，不按滚动比例**。
+/// 编辑器报出"视口顶部行号"，预览二分找"起始行 <= 该行"的最后一个块并落位；
+/// 反向则取预览顶部块的起始行，让编辑器滚到那一行。图片/代码块/表格高度不均匀时，
+/// 按比例联动必然累积错位，按行锚定则每一屏都对得上。
+///
+/// 防回环不靠"静音若干帧"这种计时猜测，而是看**本帧谁被程序化强制了**：
+/// 被强制的一侧一律不当作"用户滚动"，所以联动只会发生一次，不会来回推。
 #[derive(Default)]
 struct ScrollSync {
-    prev_editor: f32,
-    prev_preview: f32,
-    /// 上一帧预览的"最大可滚动量"。测量/重排会让它频繁变化，
-    /// 这种变化不是用户在滚轮/拖滚动条，不能据此反过来推动编辑区。
-    prev_preview_max: f32,
-    force_editor: Option<f32>,
-    force_preview: Option<f32>,
-    /// 跳转后的保护帧数：这段时间内只允许"编辑区 → 预览"联动，
-    /// 否则预览会按比例把编辑区拉回原处，跳转看起来就"没生效"。
+    /// 上一帧：编辑区顶部行号 / 预览顶部块对应的源码行（留作诊断）
+    prev_editor_line: usize,
+    prev_preview_line: usize,
+    /// 上一帧：两侧的滚动像素（判断"用户是否真的滚了"）
+    prev_editor_offset: f32,
+    prev_preview_offset: f32,
+    /// 目标：下一帧要让编辑区 / 预览滚到的源码行
+    editor_to_line: Option<usize>,
+    preview_to_line: Option<usize>,
+    /// 目标：直接用像素落位（查找跳转、--scroll 自检用）
+    editor_to_px: Option<f32>,
+    preview_to_px: Option<f32>,
+    /// 预览重排中（高度在变）时不做行号换算
     hold: u32,
 }
 
 impl ScrollSync {
-    fn apply(&mut self, editor: (f32, f32), preview: (f32, f32)) {
-        let editor_moved = (editor.0 - self.prev_editor).abs() > 0.5;
-        let preview_moved = (preview.0 - self.prev_preview).abs() > 0.5;
-        // 预览的 max 在变 = 后台还在测量 / 刚刚重排过：此时的 offset 变化不是用户滚动
-        let preview_relayout = (preview.1 - self.prev_preview_max).abs() > 1.0;
-        self.prev_preview_max = preview.1;
-        if self.hold > 0 {
-            self.hold -= 1;
-            // 只把"编辑区跳到了新位置"这件事告诉预览，不从预览往编辑区推
-            if editor_moved && editor.1 > 0.0 {
-                let ratio = (editor.0 / editor.1).clamp(0.0, 1.0);
-                self.force_preview = Some(ratio * preview.1);
-            }
-            self.prev_editor = editor.0;
-            self.prev_preview = preview.0;
-            return;
+    /// 切文档/新建标签时的初值：基准线定在第 1 行，避免首帧被误判成"用户滚动"。
+    fn fresh() -> Self {
+        Self {
+            prev_editor_line: 1,
+            prev_preview_line: 1,
+            ..Self::default()
         }
-        if editor.1 > 1.0 && preview.1 > 1.0 {
-            if editor_moved && !preview_moved {
-                let ratio = (editor.0 / editor.1).clamp(0.0, 1.0);
-                self.force_preview = Some(ratio * preview.1);
-            } else if preview_moved && !editor_moved && !preview_relayout {
-                let ratio = (preview.0 / preview.1).clamp(0.0, 1.0);
-                self.force_editor = Some(ratio * editor.1);
-            }
-        }
-        self.prev_editor = editor.0;
-        self.prev_preview = preview.0;
     }
+
+    fn editor_scrolled(&mut self, line: usize) {
+        self.preview_to_line = Some(line);
+        self.prev_editor_line = line;
+    }
+
+    fn preview_scrolled(&mut self, line: usize) {
+        self.editor_to_line = Some(line);
+        self.prev_preview_line = line;
+    }
+
+    fn tick(&mut self) {
+        self.hold = self.hold.saturating_sub(1);
+    }
+}
+
+/// 帧耗时自检状态。
+struct Profile {
+    frames: u32,
+    log: PathBuf,
+    samples: Vec<f32>,
+    panes: Vec<f32>,
+    editor: Vec<f32>,
+    preview: Vec<f32>,
+}
+
+/// 自检截图请求（自动化验收用：不依赖窗口层级，程序自己截自己的画面）。
+struct ShotRequest {
+    path: std::path::PathBuf,
+    frame: u32,
+    sent: bool,
 }
 
 pub struct MdApp {
@@ -155,28 +182,28 @@ pub struct MdApp {
     find_pending_jump: Option<usize>,
     /// 自检：再等这么多帧后模拟一次编辑（敲字）
     sim_edit_in: Option<u32>,
+    /// 自检：下一帧让编辑区滚到指定像素
+    sim_scroll_editor: Option<f32>,
+    /// 自检：模拟"用户把编辑区滚到第 N 行"
+    sim_user_editor: Option<usize>,
+    /// 自检：模拟"用户把预览滚到第 N 行"
+    sim_user_preview: Option<usize>,
+    /// 自检：(是否编辑区, 目标行号)——下一帧直接落位，但不当成程序化滚动
+    sim_scroll_to: Option<(bool, usize)>,
     /// 上一帧预览视口顶部的块序号（自检用）
     last_first_block: usize,
+    /// 上一帧编辑区视口顶部行号（自检用）
+    last_editor_line: usize,
+    /// 上一帧"行号跳转"算出的像素（自检用）
+    last_line_jump: Option<f32>,
+    /// 上一帧收到的"跳到第几行"请求（自检用）
+    last_line_req: Option<usize>,
+    /// 上一帧编辑区 / 预览是否被程序化强制落位（自检用）
+    last_forced_editor: bool,
+    last_forced_preview: bool,
     /// 自检：逐帧记录滚动状态
     trace: Option<std::fs::File>,
     trace_frame: u64,
-}
-
-/// 帧耗时自检状态。
-struct Profile {
-    frames: u32,
-    log: PathBuf,
-    samples: Vec<f32>,
-    panes: Vec<f32>,
-    editor: Vec<f32>,
-    preview: Vec<f32>,
-}
-
-/// 自检截图请求（自动化验收用：不依赖窗口层级，程序自己截自己的画面）。
-struct ShotRequest {
-    path: std::path::PathBuf,
-    frame: u32,
-    sent: bool,
 }
 
 impl MdApp {
@@ -199,12 +226,34 @@ impl MdApp {
         let mut find_query: Option<String> = None;
         let mut find_hit: Option<usize> = None;
         let mut sim_edit: Option<u32> = None;
+        let mut sim_scroll_editor: Option<f32> = None;
+        let mut sim_user_editor: Option<usize> = None;
+        let mut sim_user_preview: Option<usize> = None;
         let mut trace_path: Option<PathBuf> = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
             if argv[index] == "--scroll" {
                 scroll_to = argv.get(index + 1).and_then(|value| value.parse::<f32>().ok());
+                index += 2;
+                continue;
+            }
+            if argv[index] == "--sim-user-editor" {
+                // 自检：等价于"用户把编辑区滚到第 N 行"，观察预览是否按行跟随
+                sim_user_editor = argv.get(index + 1).and_then(|v| v.parse::<usize>().ok());
+                index += 2;
+                continue;
+            }
+            if argv[index] == "--sim-user-preview" {
+                // 自检：等价于"用户把预览滚到第 N 行"，观察编辑区是否按行跟随
+                sim_user_preview = argv.get(index + 1).and_then(|v| v.parse::<usize>().ok());
+                index += 2;
+                continue;
+            }
+            if argv[index] == "--sim-scroll-editor" {
+                // 自检：让编辑区直接滚到指定像素，观察预览是否按行跟随
+                let value = argv.get(index + 1).and_then(|v| v.parse::<f32>().ok());
+                sim_scroll_editor = value;
                 index += 2;
                 continue;
             }
@@ -290,7 +339,7 @@ impl MdApp {
             find: FindState::default(),
             show_find: false,
             show_replace: false,
-            sync: ScrollSync::default(),
+            sync: ScrollSync::fresh(),
             status: font_note.clone(),
             font_note,
             shot,
@@ -300,9 +349,18 @@ impl MdApp {
             shot_scroll: scroll_to,
             find_pending_jump: None,
             sim_edit_in: None,
+            sim_scroll_editor: None,
+            sim_user_editor: None,
+            sim_user_preview: None,
+            sim_scroll_to: None,
             trace: None,
             trace_frame: 0,
             last_first_block: 0,
+            last_editor_line: 0,
+            last_line_jump: None,
+            last_line_req: None,
+            last_forced_editor: false,
+            last_forced_preview: false,
         };
 
         if cli_files.is_empty() {
@@ -315,11 +373,22 @@ impl MdApp {
         if let Some(frames) = sim_edit {
             app.sim_edit_in = Some(frames);
         }
+        if let Some(px) = sim_scroll_editor {
+            app.sim_scroll_editor = Some(px);
+        }
+        if let Some(line) = sim_user_editor {
+            app.sim_user_editor = Some(line);
+        }
+        if let Some(line) = sim_user_preview {
+            app.sim_user_preview = Some(line);
+        }
         if let Some(path) = trace_path {
             app.trace = std::fs::File::create(path).ok();
             use std::io::Write;
             if let Some(file) = app.trace.as_mut() {
-                let _ = file.write_all(b"frame,editor,editor_max,preview,hold,preview_first_block\n");
+                let _ = file.write_all(
+                    b"frame,editor,editor_max,preview,forced_preview,preview_first_block,editor_top_line,preview_block_line,forced_editor,line_req,line_jump,hold,preview_to_line\n",
+                );
             }
         }
         // 自检：直接跑一次查找并跳到指定命中（验证"双击结果跳转"的滚动）
@@ -339,7 +408,7 @@ impl MdApp {
         let tab = Tab::new(id, doc, self.autorender);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
-        self.sync = ScrollSync::default();
+        self.sync = ScrollSync::fresh();
         self.active
     }
 
@@ -377,7 +446,7 @@ impl MdApp {
         } else if index < self.active {
             self.active -= 1;
         }
-        self.sync = ScrollSync::default();
+        self.sync = ScrollSync::fresh();
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -569,21 +638,40 @@ impl MdApp {
         }
 
         let autorender = self.autorender;
-        let mut force_editor = self.sync.force_editor.take();
+        self.sync.tick();
+        let mut force_editor = self.sync.editor_to_px.take();
+        let mut editor_jump_line = self.sync.editor_to_line.take();
+        let simulate_editor = matches!(self.sim_scroll_to, Some((true, _)));
+        if let Some((_, line)) = self.sim_scroll_to.filter(|(is_editor, _)| *is_editor) {
+            self.sim_scroll_to = None;
+            // 模拟用户把编辑区滚到这一行：算出像素直接落位，但不算"程序化强制"
+            let lines = self.tabs[index].block_lines.clone();
+            if let Some(y) = self.tabs[index].layout.y_of_line(&lines, line) {
+                force_editor = Some(y.max(0.0));
+            }
+        }
+        let mut forced_editor = (force_editor.is_some() && !simulate_editor)
+            || editor_jump_line.is_some();
         if let Some(offset) = self.shot_scroll.take() {
             self.tabs[index].scroll_preview = offset;
-            self.sync.force_preview = Some(offset);
+            self.sync.preview_to_px = Some(offset);
         }
         let mut jump_next: Option<f32> = None;
+        let mut line_jump_next: Option<f32> = None;
         let jump_target = self.tabs[index].pending_editor_scroll.take();
         if jump_target.is_some() {
             // 跳转优先：本帧不能再受滚动同步的强制偏移，否则 jump 会被覆盖
             force_editor = None;
-            self.sync.force_editor = None;
-            // 跳转后保护 4 帧，让滚动同步别把编辑区拉回去
+            self.sync.editor_to_px = None;
+            self.sync.editor_to_line = None;
+            editor_jump_line = None;
+            // 跳转后静音 4 帧，让联动别把编辑区拉回去
             self.sync.hold = 4;
+            forced_editor = true;
         }
         let mut editor_metrics = (0.0f32, 0.0f32);
+        let mut editor_top_line = 0usize;
+        let mut tab_editor_offset = 0.0f32;
         let mut edited = false;
         let split_width = (ui.available_width() * 0.5 - 12.0).max(240.0);
         let editor_start = std::time::Instant::now();
@@ -605,15 +693,23 @@ impl MdApp {
                         egui::Id::unique(("editor", tab.id)),
                         force_editor,
                         jump_target,
+                        editor_jump_line,
                     );
                     edited = out.changed;
                     tab.scroll_editor = out.offset;
                     tab.scroll_max = out.max_offset;
+                    editor_top_line = out.top_line;
                     if let Some(wanted) = out.jump_offset {
                         // 下一帧用精确偏移落位（vertical_scroll_offset 是直接赋值，不受动画/光标跟随影响）
                         jump_next = Some(wanted);
                     }
+                    self.last_line_req = editor_jump_line;
+                    self.last_line_jump = out.line_jump_offset;
+                    if let Some(wanted) = out.line_jump_offset {
+                        line_jump_next = Some(wanted);
+                    }
                     editor_metrics = (out.offset, out.max_offset);
+                    tab_editor_offset = out.offset;
                 });
             if edited {
                 tab.doc.dirty = true;
@@ -631,7 +727,9 @@ impl MdApp {
                 None => tab.needs_parse,
             };
             if tab.needs_parse && ready {
-                tab.blocks = md_core::parse(&tab.doc.text);
+                let (blocks, lines) = md_core::parse_with_lines(&tab.doc.text);
+                tab.blocks = blocks;
+                tab.block_lines = lines;
                 tab.needs_parse = false;
                 tab.parse_due = None;
                 tab.revision = tab.revision.wrapping_add(1);
@@ -639,21 +737,60 @@ impl MdApp {
                 // 重排会重置预览高度缓存（先估算、再逐步测准），滚动量在接下来若干帧里一直在变。
                 // 这期间不能让"预览动了 → 编辑区跟着动"的联动生效，否则用户一敲字整窗就被拖着滚。
                 self.sync.hold = 8;
-                self.sync.force_editor = None;
+                self.sync.editor_to_line = None;
+                self.sync.preview_to_line = None;
             } else if let Some(at) = due {
                 let wait = at.saturating_duration_since(std::time::Instant::now());
                 ctx.request_repaint_after(wait);
             }
         }
 
-        if let Some(wanted) = jump_next {
-            self.sync.force_editor = Some(wanted);
+        if let Some(wanted) = jump_next.or(line_jump_next) {
+            self.sync.editor_to_px = Some(wanted);
             self.sync.hold = 4;
+            forced_editor = true;
             ctx.request_repaint();
+        }
+        // 编辑区滚了 → 按行号推预览（VNote 的 syncEditorPositionToPreview）。
+        // 本帧若是我们自己强制落位（force_editor / 行号跳转），就不算用户滚动。
+        if editor_top_line > 0 {
+            let moved = (tab_editor_offset - self.sync.prev_editor_offset).abs() > 0.5;
+            self.sync.prev_editor_offset = tab_editor_offset;
+            let line_changed = editor_top_line != self.sync.prev_editor_line;
+            self.sync.prev_editor_line = editor_top_line;
+            // 用户滚动 = 滚动量变了、顶部行号也变了、且不是我们程序化挪的
+            if !forced_editor && moved && line_changed && self.sync.hold == 0 {
+                self.sync.editor_scrolled(editor_top_line);
+            }
         }
         self.last_editor_ms = editor_start.elapsed().as_secs_f32() * 1000.0;
         let preview_start = std::time::Instant::now();
-        let force_preview = self.sync.force_preview.take();
+        // 目标行号 → 预览里的像素 y（二分最后一个起始行 <= 目标的块）
+        let mut force_preview = self.sync.preview_to_px.take();
+        let simulate_preview = matches!(self.sim_scroll_to, Some((false, _)));
+        if let Some((_, line)) = self.sim_scroll_to.filter(|(is_editor, _)| !*is_editor) {
+            self.sim_scroll_to = None;
+            let lines = self.tabs[index].block_lines.clone();
+            if let Some(y) = self.tabs[index].layout.y_of_line(&lines, line) {
+                force_preview = Some(y.max(0.0));
+            }
+        }
+        let mut forced_preview = force_preview.is_some() && !simulate_preview;
+        if let Some(line) = self.sync.preview_to_line {
+            // 显式的像素请求（查找跳转 / --scroll 自检）优先，别被同帧的联动覆盖
+            if force_preview.is_none() {
+                // 高度缓存要等第一帧预览画过才有；没准备好就留到下帧再落位（丢掉会永远停在原地）
+                let lines = self.tabs[index].block_lines.clone();
+                if let Some(y) = self.tabs[index].layout.y_of_line(&lines, line) {
+                    force_preview = Some(y);
+                }
+            }
+            if force_preview.is_some() {
+                self.sync.preview_to_line = None;
+                forced_preview = true;
+                ctx.request_repaint();
+            }
+        }
         let mut preview_metrics = (0.0f32, 0.0f32);
         let mut preview_first_block = 0usize;
         {
@@ -690,7 +827,8 @@ impl MdApp {
                 let offset = output.state.clamped_offset().y;
                 // 测量让视口上方变高/变矮时，补偿滚动量（画面不跳）
                 if anchor_delta.abs() > 0.5 {
-                    self.sync.force_preview = Some((offset + anchor_delta).max(0.0));
+                    // 纯校正：顶部块没变，不会触发联动，所以不必标记成"程序化滚动"
+                    self.sync.preview_to_px = Some((offset + anchor_delta).max(0.0));
                 }
                 tab.scroll_preview = offset;
                 preview_metrics = (
@@ -699,9 +837,36 @@ impl MdApp {
                 );
             });
         }
+        self.last_editor_line = editor_top_line;
+        self.last_forced_editor = forced_editor;
+        self.last_forced_preview = forced_preview;
         self.last_first_block = preview_first_block;
         self.last_preview_ms = preview_start.elapsed().as_secs_f32() * 1000.0;
-        self.sync.apply(editor_metrics, preview_metrics);
+        let _ = (editor_metrics, preview_metrics);
+        // 预览滚了 → 按"顶部块对应的源码行"推编辑区。同理，被强制落位的帧不算用户滚动。
+        let preview_line = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.block_lines.get(preview_first_block).copied());
+        if let Some(line) = preview_line {
+            let preview_offset = preview_metrics.0;
+            self.sync.prev_preview_offset = preview_offset;
+            let line_changed = line != self.sync.prev_preview_line;
+            self.sync.prev_preview_line = line;
+            if !forced_preview && line_changed && self.sync.hold == 0 {
+                self.sync.preview_scrolled(line);
+            }
+        }
+    }
+
+    /// 查找定位后，让预览也滚到命中那一行附近（按行号锚定，不按比例）。
+    fn follow_find_line(&mut self) {
+        if let Some(line) = self.find.current_line() {
+            // 命中行上方留一点余量，看起来更自然
+            let target = line.saturating_sub(2).max(1);
+            self.sync.preview_to_line = Some(target);
+            self.sync.hold = 4;
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -748,6 +913,7 @@ impl MdApp {
                 self.tabs[active].pending_selection = Some((start, end));
                 self.tabs[active].pending_focus_editor = true;
             }
+            self.follow_find_line();
         }
         let output = dialogs::show(ctx, &mut self.find, &mut self.show_find, &mut self.show_replace);
         let mut current_range = None;
@@ -775,6 +941,7 @@ impl MdApp {
             if let Some((start, end)) = self.find.current_char_range(&text) {
                 self.tabs[self.active].pending_selection = Some((start, end));
             }
+            self.follow_find_line();
         }
         if output.replace_one {
             if let Some((start, end)) = self.find.current_char_range(&text) {
@@ -838,7 +1005,7 @@ impl MdApp {
                 Action::SelectTab(index) => {
                     if index != self.active {
                         self.active = index;
-                        self.sync = ScrollSync::default();
+                        self.sync = ScrollSync::fresh();
                     }
                 }
                 Action::ToggleAutoRender => {
@@ -855,7 +1022,9 @@ impl MdApp {
                 }
                 Action::RenderNow => {
                     for tab in &mut self.tabs {
-                        tab.blocks = md_core::parse(&tab.doc.text);
+                        let (blocks, lines) = md_core::parse_with_lines(&tab.doc.text);
+                tab.blocks = blocks;
+                tab.block_lines = lines;
                         tab.needs_parse = false;
                     }
                     self.status = "已重新渲染".to_string();
@@ -974,6 +1143,15 @@ impl MdApp {
 }
 
 impl eframe::App for MdApp {
+    /// 不持久化 egui 内存。
+    ///
+    /// eframe 默认 `true`，会把每个 `ScrollArea` 的偏移一起存到
+    /// `%APPDATA%\rust-markdown-editor`，下次启动原样恢复——打开一篇新文档却停在上次
+    /// 那篇的滚动位置，既反直觉又会让"按行同步"的初值不可控。窗口尺寸仍由 eframe 自己持久化。
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         let ctx = ui.ctx().clone();
@@ -992,6 +1170,23 @@ impl eframe::App for MdApp {
         let panes_ms = panes_start.elapsed().as_secs_f32() * 1000.0;
         self.find_panel(&ctx);
         self.apply_actions(&ctx, actions);
+
+        // 自检：模拟用户滚动某一侧——把该侧直接挪到目标行，但**不**标记成程序化滚动，
+        // 让"滚动量变化 → 联动"这条真实链路自己去跑。
+        if let Some(line) = self.sim_user_editor.take() {
+            self.sim_scroll_to = Some((true, line));
+            ctx.request_repaint();
+        }
+        if let Some(line) = self.sim_user_preview.take() {
+            self.sim_scroll_to = Some((false, line));
+            ctx.request_repaint();
+        }
+
+        // 自检：让编辑区滚到指定像素，观察预览是否按行跟随
+        if let Some(px) = self.sim_scroll_editor.take() {
+            self.sync.editor_to_px = Some(px);
+            ctx.request_repaint();
+        }
 
         // 自检：模拟一次"敲字"（等价于用户在编辑区插入文本）
         if let Some(left) = self.sim_edit_in.as_mut() {
@@ -1021,16 +1216,40 @@ impl eframe::App for MdApp {
         if self.trace.is_some() {
             use std::io::Write;
             let index = self.active.min(self.tabs.len().saturating_sub(1));
-            let (editor, editor_max, preview) = self
+            let (editor, editor_max, preview, top_line, block_line) = self
                 .tabs
                 .get(index)
-                .map(|tab| (tab.scroll_editor, tab.scroll_max, tab.scroll_preview))
-                .unwrap_or((0.0, 0.0, 0.0));
+                .map(|tab| {
+                    (
+                        tab.scroll_editor,
+                        tab.scroll_max,
+                        tab.scroll_preview,
+                        self.last_editor_line,
+                        tab.block_lines
+                            .get(self.last_first_block)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0.0, 0.0, 0.0, 0, 0));
             self.trace_frame += 1;
             let line = format!(
-                "{},{:.1},{:.1},{:.1},{},{}\n",
-                self.trace_frame, editor, editor_max, preview, self.sync.hold, self.last_first_block
+                "{},{:.1},{:.1},{:.1},{},{},{},{},{},{:?},{:?},{},{:?}\n",
+                self.trace_frame,
+                editor,
+                editor_max,
+                preview,
+                self.last_forced_preview as u8,
+                self.last_first_block,
+                top_line,
+                block_line,
+                self.last_forced_editor as u8,
+                self.last_line_req,
+                self.last_line_jump,
+                self.sync.hold,
+                self.sync.preview_to_line
             );
+
             if let Some(file) = self.trace.as_mut() {
                 let _ = file.write_all(line.as_bytes());
             }

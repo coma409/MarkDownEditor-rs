@@ -87,6 +87,12 @@ impl FindState {
         self.rows.get(self.index).map(|row| row.line)
     }
 
+    /// 当前命中所在的源码行号（1-based）——预览侧据此按行同步（VNote 的
+    /// `navigateToSourcePosition` 也是把行号发给渲染侧的）。
+    pub fn current_line(&self) -> Option<usize> {
+        self.rows.get(self.index).map(|row| row.line)
+    }
+
     /// 当前匹配的字符范围（1-based 序号展示时用 `index + 1`）。
     pub fn current_char_range(&self, text: &str) -> Option<(usize, usize)> {
         let m = self.matches.get(self.index)?;
