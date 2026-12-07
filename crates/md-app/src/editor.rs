@@ -112,6 +112,11 @@ pub fn show(
     // 命中范围先换算成字节区间（一次性），layouter 里只按区间切片。
     // 必须在构造 TextEdit（它会 &mut text）之前算。
     let ranges = std::sync::Arc::new(byte_ranges(text, highlights));
+    // 编辑区（那块白底）要始终铺满面板：按当前可用高度换算成行数。
+    // 写死行数会在窗口放大后留下一条灰底，窗口缩小时又多出无谓的纵向滚动。
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+    let viewport_height = ui.available_height().max(row_height);
+    let visible_rows = ((viewport_height / row_height).ceil() as usize).max(3);
     let output = area.show(ui, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         let mut edit = egui::TextEdit::multiline(text)
@@ -119,7 +124,7 @@ pub fn show(
             .font(egui::TextStyle::Monospace)
             .code_editor()
             .desired_width(f32::INFINITY)
-            .desired_rows(48)
+            .desired_rows(visible_rows)
             .lock_focus(true);
         let mut layouter_holder;
         if !ranges.is_empty() {

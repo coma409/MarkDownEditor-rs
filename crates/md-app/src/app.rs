@@ -240,6 +240,7 @@ impl MdApp {
         let mut sim_scroll_editor: Option<f32> = None;
         let mut sim_user_editor: Option<usize> = None;
     let mut close_find_at: Option<u32> = None;
+    let mut new_doc_at_start = false;
         let mut sim_user_preview: Option<usize> = None;
         let mut trace_path: Option<PathBuf> = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
@@ -291,6 +292,12 @@ impl MdApp {
             if argv[index] == "--find-replace" {
                 // 自检：查找面板以"替换"形态打开
                 show_replace_panel = true;
+                index += 1;
+                continue;
+            }
+            if argv[index] == "--new-doc" {
+                // 自检：启动即执行一次"新建"（验证空状态下 Ctrl+N 的命名与行为）
+                new_doc_at_start = true;
                 index += 1;
                 continue;
             }
@@ -356,7 +363,7 @@ impl MdApp {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
-            untitled_seq: 1,
+            untitled_seq: 0,
             autorender: true,
             theme: Theme::default(),
             cache: AssetCache::default(),
@@ -392,12 +399,13 @@ impl MdApp {
             last_forced_preview: false,
         };
 
-        if cli_files.is_empty() {
-            app.push_tab(Document::new("Tab1"));
-        } else {
-            for path in cli_files {
-                app.open_path(&path);
-            }
+        // 启动时不预建空白标签：没有文件参数就停在"欢迎/空状态"，
+        // 由用户自己新建（Ctrl+N）或打开（Ctrl+O）。新建默认名也从 "Tab 1" 开始。
+        for path in cli_files {
+            app.open_path(&path);
+        }
+        if new_doc_at_start {
+            app.new_untitled();
         }
         if let Some(frames) = sim_edit {
             app.sim_edit_in = Some(frames);
