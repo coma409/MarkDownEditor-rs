@@ -48,6 +48,10 @@ pub struct Options {
     pub trace_path: Option<PathBuf>,
     /// `--shot-at <帧号>`：截图前至少等这么多帧（配合别的自检动作）
     pub shot_at: Option<u32>,
+    /// `--view <split|source|preview>`：启动即切到该浏览模式
+    pub view: Option<String>,
+    /// `--shot-delay-ms <毫秒>`：截图前至少等这么久（等外部按键注入用）
+    pub shot_delay_ms: Option<u64>,
     /// `--resize-at <帧号>=<宽>x<高>`：到第 N 帧改变窗口尺寸
     pub resize_at: Option<(u32, [f32; 2])>,
     /// `--sim-split-at <帧号>=<像素>`：到第 N 帧模拟"用户把分隔条拖到该宽度"
@@ -129,6 +133,14 @@ pub fn parse(argv: Vec<String>) -> Options {
             }
             "--trace-scroll" => {
                 options.trace_path = argv.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--shot-delay-ms" => {
+                options.shot_delay_ms = argv.get(index + 1).and_then(|value| value.parse().ok());
+                index += 2;
+            }
+            "--view" => {
+                options.view = argv.get(index + 1).map(|value| value.to_ascii_lowercase());
                 index += 2;
             }
             "--shot-at" => {

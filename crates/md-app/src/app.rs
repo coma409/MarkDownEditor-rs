@@ -79,6 +79,10 @@ enum Action {
     CloseTab(usize),
     SelectTab(usize),
     ToggleAutoRender,
+    /// 直接切到某个浏览模式
+    SetView(crate::view::ViewMode),
+    /// 循环切换浏览模式（Ctrl+P）
+    CycleView,
     RenderNow,
     ShowFind,
     ShowReplace,
@@ -155,6 +159,10 @@ struct ShotRequest {
     sent: bool,
     /// 至少要等这么多帧才允许截（默认 8；配合 `--resize-at` 等自检动作时可加大）
     min_frame: u32,
+    /// 至少等这么久（真实时间）才允许截，用于"等待外部按键注入"这类场景
+    min_wait: Option<std::time::Duration>,
+    /// 请求发起的时刻（配合 `min_wait`）
+    started: std::time::Instant,
 }
 
 pub struct MdApp {
@@ -171,6 +179,8 @@ pub struct MdApp {
     sync: ScrollSync,
     /// 左右分栏宽度策略（默认 1:1，窗口缩放时按比例跟随）
     split: crate::split::SplitRatio,
+    /// 浏览模式：分栏 / 仅源码 / 仅渲染（`Ctrl+P` 循环）
+    view: crate::view::ViewMode,
     status: String,
     font_note: String,
     /// 自检截图：`--screenshot <路径>` 时，稳定 8 帧后截屏存盘并退出
@@ -245,6 +255,8 @@ impl MdApp {
             frame: 0,
             sent: false,
             min_frame: options.shot_at.unwrap_or(8),
+            min_wait: options.shot_delay_ms.map(std::time::Duration::from_millis),
+            started: std::time::Instant::now(),
         });
         let profile = options.profile.as_ref().map(|(frames, log)| Profile {
             frames: *frames,
@@ -269,6 +281,11 @@ impl MdApp {
             show_replace: false,
             sync: ScrollSync::fresh(),
             split: crate::split::SplitRatio::default(),
+            view: match options.view.as_deref() {
+                Some("source") => crate::view::ViewMode::Source,
+                Some("preview") => crate::view::ViewMode::Preview,
+                _ => crate::view::ViewMode::Split,
+            },
             last_total_width: 0.0,
             resize_at: options.resize_at,
             sim_split_at: options.sim_split_at,
@@ -382,6 +399,28 @@ impl MdApp {
         self.sync = ScrollSync::fresh();
     }
 
+    /// 切换浏览模式。
+    ///
+    /// 切换只改变"画哪几块"：文档、光标、滚动位置都不动。但要让两侧的滚动联动
+    /// 停一会儿——宽度变化会引起重排，重排又会改变"视口顶部是哪个块"，
+    /// 那种变化不能被当成用户滚动（否则切模式时画面会被对方拽走）。
+    fn set_view(&mut self, mode: crate::view::ViewMode) {
+        if self.view == mode {
+            return;
+        }
+        self.view = mode;
+        self.sync.editor_to_line = None;
+        self.sync.preview_to_line = None;
+        self.sync.editor_to_px = None;
+        self.sync.preview_to_px = None;
+        self.sync.hold = 6;
+        self.status = match mode {
+            crate::view::ViewMode::Split => "浏览模式：分栏".to_string(),
+            crate::view::ViewMode::Source => "浏览模式：仅源码（Ctrl+P 切换）".to_string(),
+            crate::view::ViewMode::Preview => "浏览模式：仅渲染（Ctrl+P 切换）".to_string(),
+        };
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         use egui::{Key, Modifiers};
         let mut push = |modifiers: Modifiers, key: Key, action: Action| {
@@ -402,6 +441,9 @@ impl MdApp {
         push(Modifiers::COMMAND, Key::R, Action::RenderNow);
         push(Modifiers::COMMAND, Key::W, Action::CloseTab(self.active));
         push(Modifiers::ALT, Key::Enter, Action::ToggleAutoRender);
+        // Ctrl+P 循环切换浏览模式（分栏 → 仅源码 → 仅渲染）。
+        // 用 Ctrl 组合而非 Shift+字母：后者是可输入字符，光标在编辑区时会把大写 P 吃掉。
+        push(Modifiers::COMMAND, Key::P, Action::CycleView);
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -458,6 +500,25 @@ impl MdApp {
                         actions.push(Action::ShowReplace);
                         ui.close();
                     }
+                    ui.separator();
+                    ui.menu_button("浏览模式        Ctrl+P", |ui| {
+                        for mode in [
+                            crate::view::ViewMode::Split,
+                            crate::view::ViewMode::Source,
+                            crate::view::ViewMode::Preview,
+                        ] {
+                            let checked = self.view == mode;
+                            let label = if mode == crate::view::ViewMode::Split {
+                                "分栏（源码 + 渲染）"
+                            } else {
+                                mode.label()
+                            };
+                            if ui.radio(checked, label).clicked() {
+                                actions.push(Action::SetView(mode));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
                 ui.menu_button("标签", |ui| {
                     if ui.button("关闭当前标签    Ctrl+W").clicked() {
@@ -619,17 +680,26 @@ impl MdApp {
         // 左右分栏：默认 1:1，窗口缩放时按同一比例跟随（用户拖过分隔条后按他的比例）。
         // egui 的 Panel 只持久化像素宽度、不会随窗口缩放按比例走，所以每帧算一次目标宽度写回去。
         let total_width = ui.available_width();
+        let (show_editor, show_preview) = self.view.shows();
         let panel_id = ui.scope_id().with("editor-panel");
         let resize_id = panel_id.with("__resize");
         let divider = ui.read_response(resize_id);
-        if divider.as_ref().is_some_and(|r| r.double_clicked()) {
+        if show_preview && divider.as_ref().is_some_and(|r| r.double_clicked()) {
             self.split.reset();
         }
-        let persisted = egui::containers::panel::PanelState::load(ui.ctx(), panel_id)
-            .map(|state| state.size().x);
-        self.split.observe(persisted, total_width);
+        // 只在分栏模式下认"用户拖过分隔条"；仅源码/仅渲染时面板宽度是被我们拉满的，不能当成用户意图
+        if self.view == crate::view::ViewMode::Split {
+            let persisted = egui::containers::panel::PanelState::load(ui.ctx(), panel_id)
+                .map(|state| state.size().x);
+            self.split.observe(persisted, total_width);
+        }
         self.last_total_width = total_width;
-        let split_width = self.split.width_for(total_width);
+        // 仅源码模式：编辑区占满整窗（不留分隔条，也不参与分栏比例）
+        let split_width = if show_preview {
+            self.split.width_for(total_width)
+        } else {
+            total_width
+        };
         self.split.mark_applied(split_width);
         if let Some(mut state) = egui::containers::panel::PanelState::load(ui.ctx(), panel_id) {
             state.outer_rect = egui::Rect::from_min_size(
@@ -642,11 +712,12 @@ impl MdApp {
         let editor_start = std::time::Instant::now();
         {
             let tab = &mut self.tabs[index];
-            egui::Panel::left("editor-panel")
-                .resizable(true)
-                .min_size(crate::split::MIN_PANE)
-                .default_size(split_width)
-                .show(ui, |ui| {
+            if show_editor {
+                egui::Panel::left("editor-panel")
+                    .resizable(show_preview)
+                    .min_size(crate::split::MIN_PANE)
+                    .default_size(split_width)
+                    .show(ui, |ui| {
                     ui.painter().rect_filled(
                         ui.available_rect_before_wrap(),
                         0.0,
@@ -701,6 +772,7 @@ impl MdApp {
                     editor_metrics = (out.offset, out.max_offset);
                     tab_editor_offset = out.offset;
                 });
+            }
             if edited {
                 tab.doc.dirty = true;
                 if autorender {
@@ -883,7 +955,10 @@ impl MdApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.split.user_adjusted() {
+                    if !self.view.status().is_empty() {
+                        ui.label(egui::RichText::new(self.view.status()).small().weak());
+                    }
+                    if self.split.user_adjusted() && self.view.shows().1 {
                         let left = (self.split.ratio() * 100.0).round();
                         ui.label(
                             egui::RichText::new(format!(
@@ -1048,6 +1123,13 @@ impl MdApp {
                         self.active = index;
                         self.sync = ScrollSync::fresh();
                     }
+                }
+                Action::SetView(mode) => {
+                    self.set_view(mode);
+                }
+                Action::CycleView => {
+                    let next = self.view.next();
+                    self.set_view(next);
                 }
                 Action::ToggleAutoRender => {
                     self.autorender = !self.autorender;
@@ -1408,8 +1490,17 @@ impl MdApp {
         };
         shot.frame += 1;
         // 等布局测量与后台公式渲染都落定，再截图（否则拍到的是占位块）
-        let settling = shot.frame < shot.min_frame.max(8) || self.cache.has_pending();
-        if settling && shot.frame < 240 {
+        let time_ready = shot
+            .min_wait
+            .is_none_or(|wait| shot.started.elapsed() >= wait);
+        let settling = shot.frame < shot.min_frame.max(8) || !time_ready || self.cache.has_pending();
+        // 指定了真实等待时间时按时间算，不能再被 240 帧的上限提前打断；
+        // 但保留一个硬上限（等待时长的基础上再加 20 秒），避免后台渲染卡住时永远不退。
+        let frame_cap = if shot.min_wait.is_some() { u32::MAX } else { 240 };
+        let give_up = shot
+            .min_wait
+            .is_some_and(|wait| shot.started.elapsed() > wait + std::time::Duration::from_secs(20));
+        if settling && !give_up && shot.frame < frame_cap {
             ctx.request_repaint();
             return;
         }
@@ -1433,7 +1524,14 @@ impl MdApp {
             self.split.ratio(),
             self.split.width_for(self.last_total_width)
         ));
-        note.push_str(&format!("split_total={:.1}\n", self.last_total_width));
+        note.push_str(&format!("split_total={:.1}\n", self.last_total_width));        note.push_str(&format!(
+            "view={}\n",
+            match self.view {
+                crate::view::ViewMode::Split => "split",
+                crate::view::ViewMode::Source => "source",
+                crate::view::ViewMode::Preview => "preview",
+            }
+        ));
         note.push_str(&format!(
             "find_query={}\nfind_index={}\nfind_total={}\n",
             self.find.query,
