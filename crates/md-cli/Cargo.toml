@@ -1,0 +1,15 @@
+[package]
+name = "md-cli"
+description = "Markdown → HTML / 公式 / 图表 无头转换工具（验收与批量导出用）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "md-cli"
+path = "src/main.rs"
+
+[dependencies]
+md-core.workspace = true
+image.workspace = true

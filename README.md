@@ -1,23 +1,114 @@
-# A Simple MarkDownEditor Demo
+# Rust Markdown 编辑器（MarkDownEditor_Demo · Rust 重写版）
 
-Just a simple editor for write markdown text file and provide HTML preview file export.
+一个左右分栏的 Markdown 编辑器：左边写、右边**原生实时预览**，可导出**自包含 HTML**。
+本仓库原本是 `Vue 3 + TypeScript + Vite 5 + Electron` 的练习项目，现已**整体重写为纯 Rust**：
 
-## Development Environment : Vue 3 + TypeScript + Vite 5 + Electron
+- **零 WebView**（不再有 Chromium / Electron）
+- **零 JavaScript / 零 TypeScript / 零 Node**（没有 `package.json`、没有 `node_modules`）
+- **零 Java**（旧版渲染 PlantUML 需要 `java -jar plantuml.jar` + Graphviz `dot.exe`，现在都不再需要）
 
-This template help me to practice developing with Vue 3 TypeScript Vite 5 and Electron.
-The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+界面由 `egui`/`eframe` 直接绘制，预览不是"生成 HTML 给浏览器看"，而是把解析结果**用 Rust 自绘**成控件。
 
-## Recommended IDE Setup
+## 快速开始
 
-- [VS Code](https://code.visualstudio.com/) + [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur) + [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.vscode-typescript-vue-plugin).
+环境要求（本机用 Chocolatey 统一管理）：
 
-## Type Support For `.vue` Imports in TS
+```powershell
+choco install rust mingw -y
+```
 
-TypeScript cannot handle type information for `.vue` imports by default, so we replace the `tsc` CLI with `vue-tsc` for type checking. In editors, we need [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.vscode-typescript-vue-plugin) to make the TypeScript language service aware of `.vue` types.
+构建与运行：
 
-If the standalone TypeScript plugin doesn't feel fast enough to you, Volar has also implemented a [Take Over Mode](https://github.com/johnsoncodehk/volar/discussions/471#discussioncomment-1361669) that is more performant. You can enable it by the following steps:
+```powershell
+cargo build --release            # 产出 target\release\md-app.exe
+cargo run -p md-app -- assets/samples/demo.md
+cargo run -p md-app              # 不带参数：打开空白标签
+cargo test --workspace           # 36 个单测
+```
 
-1. Disable the built-in TypeScript Extension
-   1. Run `Extensions: Show Built-in Extensions` from VSCode's command palette
-   2. Find `TypeScript and JavaScript Language Features`, right click and select `Disable (Workspace)`
-2. Reload the VSCode window by running `Developer: Reload Window` from the command palette.
+无头转换（批量导出 / 自动化验收）：
+
+```powershell
+cargo run -p md-cli -- convert assets/samples/demo.md -o demo.html
+cargo run -p md-cli -- math "\int_0^1 x^2\,dx" --display --px 20 -o formula.svg
+cargo run -p md-cli -- diagram mermaid 图.mmd -o 图.png --scale 2
+cargo run -p md-cli -- diagram plantuml 图.puml -o 图.svg
+```
+
+## 旧 → 新：技术栈对照
+
+| 旧实现（JS/Java） | 新实现（纯 Rust） | 说明 |
+|---|---|---|
+| Vue 3 + Vuex + vue-router | `egui` 0.38 立即模式 GUI | 标签页、菜单、查找替换窗口全部原生控件 |
+| TypeScript + Vite 5 构建 | `cargo` | 无打包器、无开发服务器 |
+| Electron 主进程/渲染进程 + IPC | `eframe` 单进程 | 文件对话框用 `rfd`，不再有 IPC 通道 |
+| marked（Markdown） | `comrak` 1.3 | GFM：表格、任务列表、删除线、自动链接 |
+| KaTeX + auto-render（数学） | `katex-rs` 0.4 + `katex-native` 0.1 | KaTeX 的 Rust 实现：先排版，再光栅化 / 出 SVG |
+| mermaid.js（图表） | `mermaid-svg` 0.8 | 纯 Rust，23 种图 → SVG |
+| PlantUML + Java + Graphviz | `plantuml-core` 0.6 | 纯 Rust 渲染核心，`render()` 直接给 SVG |
+| prismjs（高亮） | `syntect` 5 | `regex-fancy` 后端，不含 C 依赖 |
+| DOMPurify（净化） | 不需要 | 预览是自绘、导出是受控生成，无注入面 |
+| — | `resvg` / `tiny-skia` | 把图表 SVG 光栅化成纹理喂给 egui |
+
+## 功能
+
+- 多标签页：新建、切换、双击标题重命名、关闭（`×`）
+- 左右分栏（可拖动分隔条）＋ **滚动同步**（按比例联动，沿用旧版思路）
+- 实时预览：标题、段落、加粗/斜体/删除线、行内代码、链接（可点击）、引用、有序/无序/任务列表、GFM 表格、代码块高亮、图片、行内与行间公式、Mermaid、PlantUML
+- **自动渲染开关**（`Alt+Enter`）；关闭后按 `Ctrl+R` 手动渲染
+- 文件：打开（多选）、保存、另存为（`.md` 或 `.html`）、全部保存、**导出 HTML**
+- 查找 / 替换：忽略大小写（与旧版 `RegExp(..., 'gi')` 一致）、可选正则、`[i/n]` 计数、全部替换
+- 中文字体：自动挂载系统 CJK 字体（微软雅黑 → 黑体 → 等线 → 宋体），并额外挂粗体字面，`**加粗**` 是真粗体
+
+## 键盘快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| `Ctrl+N` / `Ctrl+O` | 新建标签 / 打开文件 |
+| `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
+| `Ctrl+F` / `Ctrl+H` | 查找 / 替换 |
+| `Ctrl+R` | 立即重新渲染 |
+| `Ctrl+W` | 关闭当前标签 |
+| `Alt+Enter` | 切换自动渲染 |
+
+## 目录结构
+
+```
+Cargo.toml                 # workspace
+crates/
+  md-core/                 # 渲染内核（无 UI，可单测）
+    src/ast.rs             # 文档模型：Block / Inline
+    src/markdown.rs        # comrak → Block（含 $…$ / $$…$$ 数学）
+    src/mathimg.rs         # katex-rs 排版 → 位图 / SVG
+    src/diagram.rs         # mermaid-svg / plantuml-core → SVG → 位图
+    src/highlight.rs       # syntect 高亮（逐行彩色片段 + 内联样式 HTML）
+    src/html.rs            # 自包含 HTML 导出（内嵌 KaTeX 字体 base64）
+    src/search.rs          # 查找/替换（字节↔字符偏移工具）
+    src/doc.rs             # 文档模型与文件读写
+    src/theme.rs           # 预览主题（颜色/字号）
+  md-app/                  # egui 原生 GUI
+    src/app.rs             # 菜单、标签栏、分栏、查找替换、文件 IO
+    src/editor.rs          # 编辑区（TextEdit + 滚动同步 + 选区定位）
+    src/preview.rs         # 自绘预览渲染器
+    src/assets.rs          # 公式/图表/图片 → egui 纹理缓存
+    src/fonts.rs           # 中文字体与粗体字面安装
+    src/dialogs.rs         # 查找/替换窗口
+  md-cli/                  # 无头转换 CLI（验收 & 批量导出）
+assets/samples/demo.md     # 覆盖全部渲染能力的样例
+```
+
+## 与旧版的已知差异
+
+1. **预览观感不同**：浏览器排版换成了 egui 自绘，行距、表格样式、代码块折行都按原生规则重做。代码块按预览宽度**折行**（浏览器里是横向滚动）。
+2. **不加载网络图片**：预览里只显示占位提示与"打开链接"（旧版由浏览器直接加载）。本地相对路径图片正常显示。
+3. **冷门语法覆盖**：`plantuml-core` / `mermaid-svg` 是纯 Rust 重实现，极冷门语句可能不支持；不支持时预览显示**红色错误块**（含原始源码），不会崩溃。旧版对 PlantUML 是"官方 Java 实现"，覆盖最全。
+4. **原始 HTML 块**：预览中按代码块展示（不自绘任意 HTML），导出时原样保留。
+5. **滚动同步**是比例联动（与旧版同一算法），不是按源码行对齐。
+
+## 旧实现归档
+
+重写前的 Vue/Electron 版本完整保留在 git 里：
+
+```powershell
+git checkout legacy-vue-electron     # 查看旧实现（tag）
+```

@@ -1,0 +1,18 @@
+[package]
+name = "md-core"
+description = "Markdown 解析 / 数学公式 / 图表 / 高亮 / HTML 导出 —— 纯 Rust 渲染内核"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+comrak.workspace = true
+katex-native.workspace = true
+mermaid-svg.workspace = true
+plantuml-core.workspace = true
+syntect.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+image.workspace = true
+regex.workspace = true
