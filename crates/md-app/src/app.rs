@@ -27,7 +27,12 @@ pub struct Tab {
     pub title_buffer: String,
     /// 待应用的光标/选区（字符下标）
     pub pending_selection: Option<(usize, usize)>,
+    /// 待滚动到的字符位置（查找结果跳转）
+    pub pending_editor_scroll: Option<usize>,
+    /// 跳转后是否把焦点交给编辑区
+    pub pending_focus_editor: bool,
     pub scroll_editor: f32,
+    pub scroll_max: f32,
     pub scroll_preview: f32,
 }
 
@@ -50,7 +55,10 @@ impl Tab {
             editing_title: false,
             title_buffer,
             pending_selection: None,
+            pending_editor_scroll: None,
+            pending_focus_editor: false,
             scroll_editor: 0.0,
+            scroll_max: 0.0,
             scroll_preview: 0.0,
         }
     }
@@ -80,12 +88,26 @@ struct ScrollSync {
     prev_preview: f32,
     force_editor: Option<f32>,
     force_preview: Option<f32>,
+    /// 跳转后的保护帧数：这段时间内只允许"编辑区 → 预览"联动，
+    /// 否则预览会按比例把编辑区拉回原处，跳转看起来就"没生效"。
+    hold: u32,
 }
 
 impl ScrollSync {
     fn apply(&mut self, editor: (f32, f32), preview: (f32, f32)) {
         let editor_moved = (editor.0 - self.prev_editor).abs() > 0.5;
         let preview_moved = (preview.0 - self.prev_preview).abs() > 0.5;
+        if self.hold > 0 {
+            self.hold -= 1;
+            // 只把"编辑区跳到了新位置"这件事告诉预览，不从预览往编辑区推
+            if editor_moved && editor.1 > 0.0 {
+                let ratio = (editor.0 / editor.1).clamp(0.0, 1.0);
+                self.force_preview = Some(ratio * preview.1);
+            }
+            self.prev_editor = editor.0;
+            self.prev_preview = preview.0;
+            return;
+        }
         if editor.1 > 1.0 && preview.1 > 1.0 {
             if editor_moved && !preview_moved {
                 let ratio = (editor.0 / editor.1).clamp(0.0, 1.0);
@@ -123,6 +145,8 @@ pub struct MdApp {
     last_preview_ms: f32,
     /// 自检截图时先用这个偏移滚动预览（`--scroll <像素>`），验证深处渲染
     shot_scroll: Option<f32>,
+    /// 自检/启动时待执行的查找跳转（命中下标）
+    find_pending_jump: Option<usize>,
 }
 
 /// 帧耗时自检状态。
@@ -159,11 +183,26 @@ impl MdApp {
         let mut shot = None;
         let mut profile = None;
         let mut scroll_to: Option<f32> = None;
+        let mut find_query: Option<String> = None;
+        let mut find_hit: Option<usize> = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
             if argv[index] == "--scroll" {
                 scroll_to = argv.get(index + 1).and_then(|value| value.parse::<f32>().ok());
+                index += 2;
+                continue;
+            }
+            if argv[index] == "--find" {
+                find_query = argv.get(index + 1).cloned();
+                index += 2;
+                continue;
+            }
+            if argv[index] == "--find-hit" {
+                find_hit = argv
+                    .get(index + 1)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .map(|n| n.saturating_sub(1));
                 index += 2;
                 continue;
             }
@@ -230,6 +269,7 @@ impl MdApp {
             last_editor_ms: 0.0,
             last_preview_ms: 0.0,
             shot_scroll: scroll_to,
+            find_pending_jump: None,
         };
 
         if cli_files.is_empty() {
@@ -238,6 +278,14 @@ impl MdApp {
             for path in cli_files {
                 app.open_path(&path);
             }
+        }
+        // 自检：直接跑一次查找并跳到指定命中（验证"双击结果跳转"的滚动）
+        if let Some(query) = find_query {
+            app.show_find = true;
+            app.find.query = query;
+            app.find.stale = true;
+            let hit = find_hit.unwrap_or(0);
+            app.find_pending_jump = Some(hit);
         }
         app
     }
@@ -466,19 +514,31 @@ impl MdApp {
         let index = self.active.min(self.tabs.len() - 1);
         // 应用查找定位
         if let Some((start, end)) = self.tabs[index].pending_selection.take() {
-            editor::set_selection(
-                &ctx,
-                egui::Id::unique(("editor", self.tabs[index].id)),
-                start,
-                end,
-            );
+            let id = egui::Id::unique(("editor", self.tabs[index].id));
+            if self.tabs[index].pending_focus_editor {
+                self.tabs[index].pending_focus_editor = false;
+                editor::set_selection(&ctx, id, start, end);
+            } else {
+                editor::set_selection_unfocused(&ctx, id, start, end);
+            }
+            // 同时把编辑区滚过去（选中位置落在视口中央）
+            self.tabs[index].pending_editor_scroll = Some(start);
         }
 
         let autorender = self.autorender;
-        let force_editor = self.sync.force_editor.take();
+        let mut force_editor = self.sync.force_editor.take();
         if let Some(offset) = self.shot_scroll.take() {
             self.tabs[index].scroll_preview = offset;
             self.sync.force_preview = Some(offset);
+        }
+        let mut jump_next: Option<f32> = None;
+        let jump_target = self.tabs[index].pending_editor_scroll.take();
+        if jump_target.is_some() {
+            // 跳转优先：本帧不能再受滚动同步的强制偏移，否则 jump 会被覆盖
+            force_editor = None;
+            self.sync.force_editor = None;
+            // 跳转后保护 4 帧，让滚动同步别把编辑区拉回去
+            self.sync.hold = 4;
         }
         let mut editor_metrics = (0.0f32, 0.0f32);
         let mut edited = false;
@@ -501,9 +561,15 @@ impl MdApp {
                         &mut tab.doc.text,
                         egui::Id::unique(("editor", tab.id)),
                         force_editor,
+                        jump_target,
                     );
                     edited = out.changed;
                     tab.scroll_editor = out.offset;
+                    tab.scroll_max = out.max_offset;
+                    if let Some(wanted) = out.jump_offset {
+                        // 下一帧用精确偏移落位（vertical_scroll_offset 是直接赋值，不受动画/光标跟随影响）
+                        jump_next = Some(wanted);
+                    }
                     editor_metrics = (out.offset, out.max_offset);
                 });
             if edited {
@@ -535,6 +601,11 @@ impl MdApp {
             }
         }
 
+        if let Some(wanted) = jump_next {
+            self.sync.force_editor = Some(wanted);
+            self.sync.hold = 4;
+            ctx.request_repaint();
+        }
         self.last_editor_ms = editor_start.elapsed().as_secs_f32() * 1000.0;
         let preview_start = std::time::Instant::now();
         let force_preview = self.sync.force_preview.take();
@@ -615,31 +686,40 @@ impl MdApp {
         if !self.show_find && !self.show_replace {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        if self.tabs.is_empty() {
             return;
-        };
+        }
+        let active = self.active.min(self.tabs.len() - 1);
+        let text = self.tabs[active].doc.text.clone();
         if self.find.stale {
-            let text = tab.doc.text.clone();
             self.find.refresh(&text);
+        }
+        if let Some(hit) = self.find_pending_jump.take() {
+            self.find.select(hit);
+            if let Some((start, end)) = self.find.current_char_range(&text) {
+                self.tabs[active].pending_selection = Some((start, end));
+                self.tabs[active].pending_focus_editor = true;
+            }
         }
         let output = dialogs::show(ctx, &mut self.find, &mut self.show_find, &mut self.show_replace);
         let mut current_range = None;
         if output.next {
             let total = self.find.matches.len();
             if total > 0 {
-                self.find.index = (self.find.index + 1) % total;
+                self.find.select((self.find.index + 1) % total);
             }
             current_range = Some(());
         }
         if output.prev {
             let total = self.find.matches.len();
             if total > 0 {
-                self.find.index = (self.find.index + total - 1) % total;
+                self.find.select((self.find.index + total - 1) % total);
             }
             current_range = Some(());
         }
         if let Some(index) = output.go_to {
-            self.find.index = index;
+            self.find.select(index);
+            self.tabs[self.active].pending_focus_editor = output.jump_focus_editor;
             current_range = Some(());
         }
         let text = self.tabs[self.active].doc.text.clone();
@@ -930,6 +1010,33 @@ impl MdApp {
         }
         shot.sent = true;
         let path = shot.path.clone();
+        // 同时写一份状态说明（自检用）：编辑区滚动位置、当前命中序号等
+        let state_path = path.with_extension("txt");
+        let mut note = String::new();
+        if let Some(tab) = self.tabs.get(self.active) {
+            note.push_str(&format!("editor_scroll={:.1}\n", tab.scroll_editor));
+            note.push_str(&format!("editor_max={:.1}\n", tab.scroll_max));
+            note.push_str(&format!("preview_scroll={:.1}\n", tab.scroll_preview));
+            note.push_str(&format!("title={}\n", tab.doc.display_title()));
+        }
+        note.push_str(&format!(
+            "find_query={}\nfind_index={}\nfind_total={}\n",
+            self.find.query,
+            self.find.index + 1,
+            self.find.matches.len()
+        ));
+        if let Some((start, end)) = self.find.current_char_range(
+            self.tabs
+                .get(self.active)
+                .map(|tab| tab.doc.text.as_str())
+                .unwrap_or(""),
+        ) {
+            note.push_str(&format!("find_char_range={start}..{end}\n"));
+        }
+        if let Some(row) = self.find.current_row() {
+            note.push_str(&format!("find_line={}\n", row));
+        }
+        let _ = std::fs::write(&state_path, note);
         let inner_ctx = ctx.clone();
         // 先借用 ctx 发起请求，回调里用克隆出来的 inner_ctx 关窗
         ctx.request_screenshot(move |image| {

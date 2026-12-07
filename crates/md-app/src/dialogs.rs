@@ -1,7 +1,21 @@
 //! 查找 / 替换浮动窗口（对应旧版 Electron 的 auxiliary window）。
+//!
+//! 结果列表是可点的：**双击某条结果**就把编辑区滚到那处并选中匹配文本
+//! （单击也会跳转，双击额外把焦点交给编辑区，方便立刻接着改）。
+//! 列表本身用 `show_rows` 虚拟化，几十万条命中也不会卡。
 
 use eframe::egui;
 use md_core::search::{self, Match};
+
+/// 一条命中的展示信息（按内容缓存，避免每帧重算）。
+struct RowInfo {
+    /// 1-based 行号
+    line: usize,
+    /// 该行内容（去掉首尾空白，过长则截断）
+    snippet: String,
+    /// 在 snippet 内的高亮区间（字符下标）
+    highlight: Option<(usize, usize)>,
+}
 
 /// 查找/替换窗口的状态。
 #[derive(Default)]
@@ -15,14 +29,25 @@ pub struct FindState {
     pub error: Option<String>,
     /// 查询条件变化后需要重算匹配
     pub stale: bool,
+    /// 当前文本的"行首字节偏移"表，用来把匹配位置换算成行号
+    line_starts: Vec<usize>,
+    /// 与 `matches` 一一对应的展示信息
+    rows: Vec<RowInfo>,
+    /// 需要把结果列表滚到这一条（上一个/下一个之后自动跟随）
+    scroll_to: Option<usize>,
 }
+
+/// 单条结果的最大展示宽度（字符数）
+const SNIPPET_CHARS: usize = 96;
 
 impl FindState {
     /// 重新计算匹配（文本或选项变化后调用）。
     pub fn refresh(&mut self, text: &str) {
         self.stale = false;
+        self.line_starts = line_starts(text);
         if self.query.is_empty() {
             self.matches.clear();
+            self.rows.clear();
             self.index = 0;
             self.error = None;
             return;
@@ -30,6 +55,10 @@ impl FindState {
         match search::find_all(text, &self.query, self.use_regex) {
             Ok(matches) => {
                 self.error = None;
+                self.rows = matches
+                    .iter()
+                    .map(|m| row_info(text, &self.line_starts, m))
+                    .collect();
                 self.matches = matches;
                 if self.index >= self.matches.len() {
                     self.index = 0;
@@ -38,9 +67,24 @@ impl FindState {
             Err(err) => {
                 self.error = Some(err);
                 self.matches.clear();
+                self.rows.clear();
                 self.index = 0;
             }
         }
+    }
+
+    /// 跳到第 `index` 条命中（并让结果列表跟随滚动）。
+    pub fn select(&mut self, index: usize) {
+        if self.matches.is_empty() {
+            return;
+        }
+        self.index = index.min(self.matches.len() - 1);
+        self.scroll_to = Some(self.index);
+    }
+
+    /// 当前命中所处的行号（1-based，展示/自检用）。
+    pub fn current_row(&self) -> Option<usize> {
+        self.rows.get(self.index).map(|row| row.line)
     }
 
     /// 当前匹配的字符范围（1-based 序号展示时用 `index + 1`）。
@@ -53,6 +97,102 @@ impl FindState {
     }
 }
 
+/// 算出所有行首的字节偏移。
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(text.len() / 40 + 1);
+    starts.push(0);
+    for (offset, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(offset + 1);
+        }
+    }
+    starts
+}
+
+/// 某字节偏移所在的行号（0-based）。
+fn line_of(starts: &[usize], byte: usize) -> usize {
+    match starts.binary_search(&byte) {
+        Ok(index) => index,
+        Err(index) => index.saturating_sub(1),
+    }
+}
+
+fn row_info(text: &str, starts: &[usize], m: &Match) -> RowInfo {
+    let line_index = line_of(starts, m.start);
+    let line_start = starts.get(line_index).copied().unwrap_or(0);
+    let line_end = starts
+        .get(line_index + 1)
+        .map(|next| next.saturating_sub(1))
+        .unwrap_or(text.len())
+        .min(text.len());
+    let line_text = text.get(line_start..line_end).unwrap_or("");
+
+    // 截断过长的行，保证命中片段仍在窗口内
+    let match_in_line = m.start.saturating_sub(line_start);
+    let chars: Vec<char> = line_text.chars().collect();
+    let match_start_char = line_text
+        .get(..match_in_line.min(line_text.len()))
+        .map(|prefix| prefix.chars().count())
+        .unwrap_or(0);
+    let lead = line_text.len() - line_text.trim_start().len();
+    let lead_chars = line_text
+        .get(..lead.min(line_text.len()))
+        .map(|prefix| prefix.chars().count())
+        .unwrap_or(0);
+
+    let (from, to) = if chars.len() <= SNIPPET_CHARS {
+        (0, chars.len())
+    } else {
+        // 让命中落在窗口中部
+        let half = SNIPPET_CHARS / 2;
+        let from = match_start_char.saturating_sub(half);
+        let from = from.min(chars.len() - SNIPPET_CHARS);
+        (from, from + SNIPPET_CHARS)
+    };
+    let mut snippet: String = chars[from..to].iter().collect();
+    let trimmed_start = snippet.len() - snippet.trim_start().len();
+    let trimmed_end = snippet.trim_end().len();
+    let prefix_ellipsis = from > 0;
+    let suffix_ellipsis = to < chars.len();
+    if trimmed_end > trimmed_start {
+        snippet = snippet[trimmed_start..trimmed_end].to_string();
+    }
+
+    // 命中在截断后 snippet 里的字符位置
+    let highlight = if match_start_char >= from && match_start_char <= to {
+        let start = match_start_char
+            .saturating_sub(from)
+            .saturating_sub(trimmed_start);
+        let end = start
+            + text
+                .get(m.start..m.end)
+                .map(|hit| hit.chars().count())
+                .unwrap_or(0)
+                .min(snippet.chars().count().saturating_sub(start));
+        Some((start, end))
+    } else {
+        None
+    };
+
+    let mut display = String::new();
+    if prefix_ellipsis {
+        display.push('…');
+    }
+    display.push_str(&snippet);
+    if suffix_ellipsis {
+        display.push('…');
+    }
+    let _ = lead_chars;
+    RowInfo {
+        line: line_index + 1,
+        snippet: display,
+        highlight: highlight.map(|(start, end)| {
+            let shift = if prefix_ellipsis { 1 } else { 0 };
+            (start + shift, end + shift)
+        }),
+    }
+}
+
 /// 窗口交互结果。
 #[derive(Default)]
 pub struct FindUiOutput {
@@ -61,7 +201,10 @@ pub struct FindUiOutput {
     pub replace_one: bool,
     pub replace_all: bool,
     pub close: bool,
+    /// 要跳到的命中下标
     pub go_to: Option<usize>,
+    /// 该跳转是否来自双击（双击额外把焦点交给编辑区）
+    pub jump_focus_editor: bool,
 }
 
 /// 画查找/替换窗口。
@@ -80,7 +223,8 @@ pub fn show(
     egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .default_width(460.0)
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-24.0, 96.0))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -136,25 +280,67 @@ pub fn show(
                         .small(),
                 );
             }
-            if !state.matches.is_empty() {
+            if !state.rows.is_empty() {
                 ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(160.0)
-                    .id_salt("find-matches")
-                    .show(ui, |ui| {
-                        for (index, m) in state.matches.iter().enumerate().take(200) {
-                            let selected = index == state.index;
-                            let label = format!(
-                                "#{} 字节 {}..{}",
-                                index + 1,
-                                m.start,
-                                m.end
-                            );
-                            if ui.selectable_label(selected, label).clicked() {
-                                output.go_to = Some(index);
-                            }
-                        }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("双击结果跳到该处")
+                            .small()
+                            .color(egui::Color32::from_gray(0x80)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("共 {} 处", state.rows.len()))
+                                .small()
+                                .color(egui::Color32::from_gray(0x80)),
+                        );
                     });
+                });
+                // 虚拟化列表：几十万条命中也不会卡
+                let row_height = ui.text_style_height(&egui::TextStyle::Small) + 6.0;
+                let total = state.rows.len();
+                let mut area = egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .id_salt("find-matches");
+                if let Some(index) = state.scroll_to.take() {
+                    // 让当前条留在视口中部
+                    let offset = (index as f32 * row_height - 90.0).max(0.0);
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show_rows(ui, row_height, total, |ui, range| {
+                    for index in range {
+                        let row = &state.rows[index];
+                        let selected = index == state.index;
+                        let response = ui
+                            .horizontal(|ui| {
+                                let label = egui::RichText::new(format!("{}", row.line))
+                                    .monospace()
+                                    .small()
+                                    .color(egui::Color32::from_gray(0x90));
+                                ui.add_sized([44.0, row_height], egui::Label::new(label));
+                                snippet_ui(ui, row, selected);
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if selected {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                2.0,
+                                ui.visuals().selection.stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if let Some((hit, focus)) = row_activation(
+                            total,
+                            index,
+                            response.double_clicked() || response.clicked(),
+                            response.double_clicked(),
+                        ) {
+                            output.go_to = Some(hit);
+                            output.jump_focus_editor = focus;
+                        }
+                    }
+                });
             }
         });
     if !open {
@@ -166,4 +352,155 @@ pub fn show(
         output.close = false;
     }
     output
+}
+
+/// 结果行被点击后的动作：`(要跳到的命中下标, 是否把焦点交给编辑区)`。
+///
+/// 单击与双击都跳转；双击额外抢焦点（用户点完可以直接接着改），单击则保留焦点在结果列表里，
+/// 方便连续点几条看。
+pub fn row_activation(
+    count: usize,
+    index: usize,
+    clicked: bool,
+    double_clicked: bool,
+) -> Option<(usize, bool)> {
+    if !clicked || index >= count {
+        return None;
+    }
+    Some((index, double_clicked))
+}
+
+/// 画一行的上下文片段：命中的那一段单独着色加底色，方便一眼扫到。
+fn snippet_ui(ui: &mut egui::Ui, row: &RowInfo, selected: bool) {
+    let size = (ui.text_style_height(&egui::TextStyle::Small) * 0.92).max(10.0);
+    let base = if selected {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let Some((start, end)) = row.highlight else {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(row.snippet.clone())
+                    .monospace()
+                    .size(size)
+                    .color(base),
+            )
+            .truncate()
+            .selectable(false),
+        );
+        return;
+    };
+    let chars: Vec<char> = row.snippet.chars().collect();
+    let start = start.min(chars.len());
+    let end = end.clamp(start, chars.len());
+    let before: String = chars[..start].iter().collect();
+    let hit: String = chars[start..end].iter().collect();
+    let after: String = chars[end..].iter().collect();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if !before.is_empty() {
+            ui.add(
+                egui::Label::new(egui::RichText::new(before).monospace().size(size).color(base))
+                    .selectable(false),
+            );
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(hit)
+                    .monospace()
+                    .size(size)
+                    .color(ui.visuals().strong_text_color())
+                    .background_color(egui::Color32::from_rgb(0xff, 0xe0, 0x82)),
+            )
+            .selectable(false),
+        );
+        if !after.is_empty() {
+            ui.add(
+                egui::Label::new(egui::RichText::new(after).monospace().size(size).color(base))
+                    .selectable(false),
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(text: &str, query: &str) -> FindState {
+        let mut state = FindState::default();
+        state.query = query.to_string();
+        state.stale = true;
+        state.refresh(text);
+        state
+    }
+
+    #[test]
+    fn counts_matches_and_maps_line_numbers() {
+        let text = "第一行 甲\n第二行 乙 乙\n第三行 甲\n";
+        let state = state_with(text, "甲");
+        assert_eq!(state.matches.len(), 2);
+        assert_eq!(state.rows[0].line, 1);
+        assert_eq!(state.rows[1].line, 3);
+        assert!(state.rows[0].snippet.contains("甲"));
+    }
+
+    #[test]
+    fn keeps_hit_inside_snippet_for_very_long_lines() {
+        // 300 个字符的长行，命中在第 250 个字符处：截断窗口必须包含命中
+        let mut line = String::new();
+        for index in 0..300 {
+            line.push(if index == 250 { '★' } else { 'x' });
+        }
+        let text = format!("{line}\n");
+        let state = state_with(&text, "★");
+        assert_eq!(state.matches.len(), 1);
+        let row = &state.rows[0];
+        assert!(row.snippet.contains('★'), "命中被截掉了：{}", row.snippet);
+        assert!(row.snippet.chars().count() <= SNIPPET_CHARS + 2);
+        let (start, end) = row.highlight.expect("长行命中应当有高亮区间");
+        let chars: Vec<char> = row.snippet.chars().collect();
+        assert!(start < end && end <= chars.len());
+        assert_eq!(chars[start..end].iter().collect::<String>(), "★");
+    }
+
+    #[test]
+    fn highlight_is_char_safe_with_cjk_and_emoji() {
+        let text = "前缀 中文😀 目标词 后缀\n";
+        let state = state_with(text, "目标词");
+        let row = &state.rows[0];
+        let (start, end) = row.highlight.expect("应当有高亮");
+        let chars: Vec<char> = row.snippet.chars().collect();
+        assert_eq!(chars[start..end].iter().collect::<String>(), "目标词");
+    }
+
+    #[test]
+    fn single_click_jumps_without_focus_double_click_focuses() {
+        assert_eq!(row_activation(10, 3, true, false), Some((3, false)));
+        assert_eq!(row_activation(10, 3, true, true), Some((3, true)));
+        // 未点击、越界都不该触发
+        assert_eq!(row_activation(10, 3, false, false), None);
+        assert_eq!(row_activation(10, 10, true, false), None);
+    }
+
+    #[test]
+    fn select_clamps_and_requests_list_follow() {
+        let state_text = "甲\n乙\n甲\n";
+        let mut state = state_with(state_text, "甲");
+        state.select(99);
+        assert_eq!(state.index, 1, "越界应夹到最后一个");
+        assert_eq!(state.scroll_to, Some(1), "要让结果列表跟到当前条");
+        state.select(0);
+        assert_eq!(state.index, 0);
+        assert_eq!(state.scroll_to, Some(0));
+    }
+
+    #[test]
+    fn empty_query_clears_results() {
+        let mut state = state_with("abc", "");
+        assert!(state.matches.is_empty());
+        assert!(state.rows.is_empty());
+        assert!(state.current_char_range("abc").is_none());
+    }
 }
