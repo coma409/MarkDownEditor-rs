@@ -15,8 +15,14 @@ pub struct Tab {
     pub id: u64,
     pub doc: Document,
     pub blocks: Vec<Block>,
-    /// 正文变了但还没重新解析（自动渲染关闭时会出现）
+    /// 正文变了但还没重新解析（自动渲染关闭、或防抖等待中）
     pub needs_parse: bool,
+    /// 内容版本号：一旦重新解析就自增，预览据此判断高度缓存是否失效
+    pub revision: u64,
+    /// 预览高度缓存（虚拟化用）
+    pub layout: preview::LayoutCache,
+    /// 输入防抖：到这个时刻才重新解析（大文件时不至于每敲一个字就重排整篇）
+    pub parse_due: Option<std::time::Instant>,
     pub editing_title: bool,
     pub title_buffer: String,
     /// 待应用的光标/选区（字符下标）
@@ -38,6 +44,9 @@ impl Tab {
             doc,
             blocks,
             needs_parse: false,
+            revision: 1,
+            layout: preview::LayoutCache::default(),
+            parse_due: None,
             editing_title: false,
             title_buffer,
             pending_selection: None,
@@ -107,6 +116,21 @@ pub struct MdApp {
     font_note: String,
     /// 自检截图：`--screenshot <路径>` 时，稳定 8 帧后截屏存盘并退出
     shot: Option<ShotRequest>,
+    /// 帧耗时自检：`--profile <帧数> [--profile-log <csv>]`
+    profile: Option<Profile>,
+    /// 上一帧里编辑区 / 预览区各自的耗时（毫秒），自检用
+    last_editor_ms: f32,
+    last_preview_ms: f32,
+}
+
+/// 帧耗时自检状态。
+struct Profile {
+    frames: u32,
+    log: PathBuf,
+    samples: Vec<f32>,
+    panes: Vec<f32>,
+    editor: Vec<f32>,
+    preview: Vec<f32>,
 }
 
 /// 自检截图请求（自动化验收用：不依赖窗口层级，程序自己截自己的画面）。
@@ -131,9 +155,36 @@ impl MdApp {
         // 命令行给了文件就直接打开，否则开一个空白标签
         let argv: Vec<String> = std::env::args().skip(1).collect();
         let mut shot = None;
+        let mut profile = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
+            if argv[index] == "--profile" {
+                let frames = argv
+                    .get(index + 1)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(30);
+                let log = argv
+                    .get(index + 2)
+                    .filter(|value| !value.starts_with("--"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| std::env::temp_dir().join("md-app-profile.csv"));
+                let consumed = if argv.get(index + 2).is_some_and(|v| !v.starts_with("--")) {
+                    3
+                } else {
+                    2
+                };
+                profile = Some(Profile {
+                    frames,
+                    log,
+                    samples: Vec::new(),
+                    panes: Vec::new(),
+                    editor: Vec::new(),
+                    preview: Vec::new(),
+                });
+                index += consumed;
+                continue;
+            }
             if argv[index] == "--screenshot" {
                 if let Some(path) = argv.get(index + 1) {
                     shot = Some(ShotRequest {
@@ -167,6 +218,9 @@ impl MdApp {
             status: font_note.clone(),
             font_note,
             shot,
+            profile,
+            last_editor_ms: 0.0,
+            last_preview_ms: 0.0,
         };
 
         if cli_files.is_empty() {
@@ -416,6 +470,7 @@ impl MdApp {
         let mut editor_metrics = (0.0f32, 0.0f32);
         let mut edited = false;
         let split_width = (ui.available_width() * 0.5 - 12.0).max(240.0);
+        let editor_start = std::time::Instant::now();
         {
             let tab = &mut self.tabs[index];
             egui::Panel::left("editor-panel")
@@ -441,15 +496,34 @@ impl MdApp {
             if edited {
                 tab.doc.dirty = true;
                 if autorender {
+                    // 防抖：停手 350 ms 再重排，避免大文件下每敲一个字都全量渲染
                     tab.needs_parse = true;
+                    tab.parse_due = Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(350),
+                    );
                 }
             }
-            if tab.needs_parse {
+            let due = tab.parse_due;
+            let ready = match due {
+                Some(at) => std::time::Instant::now() >= at,
+                None => tab.needs_parse,
+            };
+            if tab.needs_parse && ready {
                 tab.blocks = md_core::parse(&tab.doc.text);
                 tab.needs_parse = false;
+                tab.revision = tab.revision.wrapping_add(1);
+                tab.layout.invalidate();
+                tab.parse_due = None;
+                tab.revision = tab.revision.wrapping_add(1);
+                tab.layout.invalidate();
+            } else if let Some(at) = due {
+                let wait = at.saturating_duration_since(std::time::Instant::now());
+                ctx.request_repaint_after(wait);
             }
         }
 
+        self.last_editor_ms = editor_start.elapsed().as_secs_f32() * 1000.0;
+        let preview_start = std::time::Instant::now();
         let force_preview = self.sync.force_preview.take();
         let mut preview_metrics = (0.0f32, 0.0f32);
         {
@@ -470,16 +544,23 @@ impl MdApp {
                 if let Some(offset) = force_preview {
                     area = area.vertical_scroll_offset(offset);
                 }
+                let mut anchor_delta = 0.0;
                 let output = area.show(ui, |ui| {
                     let mut cx = PreviewCtx {
                         theme: &theme,
                         cache,
                         base_dir,
                         width: content_width,
+                        measuring: false,
                     };
-                    preview::show(ui, &tab.blocks, &mut cx);
+                    anchor_delta =
+                        preview::show(ui, &tab.blocks, &mut cx, &mut tab.layout, tab.revision);
                 });
                 let offset = output.state.clamped_offset().y;
+                // 测量让视口上方变高/变矮时，补偿滚动量（画面不跳）
+                if anchor_delta.abs() > 0.5 {
+                    self.sync.force_preview = Some((offset + anchor_delta).max(0.0));
+                }
                 tab.scroll_preview = offset;
                 preview_metrics = (
                     offset,
@@ -487,6 +568,7 @@ impl MdApp {
                 );
             });
         }
+        self.last_preview_ms = preview_start.elapsed().as_secs_f32() * 1000.0;
         self.sync.apply(editor_metrics, preview_metrics);
     }
 
@@ -752,21 +834,63 @@ impl MdApp {
 
 impl eframe::App for MdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
         self.handle_shortcuts(&ctx, &mut actions);
         self.menu_bar(ui, &mut actions);
         self.tab_bar(ui, &mut actions);
         self.status_bar(ui);
+        let panes_start = std::time::Instant::now();
         self.panes(ui);
+        let panes_ms = panes_start.elapsed().as_secs_f32() * 1000.0;
         self.find_panel(&ctx);
         self.apply_actions(&ctx, actions);
         self.update_window_title(&ctx);
         self.drive_screenshot(&ctx);
+        self.record_frame(frame_start.elapsed().as_secs_f32() * 1000.0, panes_ms, &ctx);
     }
 }
 
 impl MdApp {
+    /// 记录一帧耗时（自检用），凑满帧数后写 CSV 并关窗。
+    fn record_frame(&mut self, total_ms: f32, panes_ms: f32, ctx: &egui::Context) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        profile.samples.push(total_ms);
+        profile.panes.push(panes_ms);
+        profile.editor.push(self.last_editor_ms);
+        profile.preview.push(self.last_preview_ms);
+        if profile.samples.len() as u32 >= profile.frames {
+            let mut out = String::from("frame,total_ms,panes_ms,editor_ms,preview_ms\n");
+            for index in 0..profile.samples.len() {
+                out.push_str(&format!(
+                    "{index},{:.3},{:.3},{:.3},{:.3}\n",
+                    profile.samples[index],
+                    profile.panes[index],
+                    profile.editor[index],
+                    profile.preview[index]
+                ));
+            }
+            let mut sorted = profile.samples.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median = sorted[sorted.len() / 2];
+            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+            out.push_str(&format!(
+                "# median_ms={median:.3} p95_ms={p95:.3} frames={}\n",
+                sorted.len()
+            ));
+            let _ = std::fs::write(&profile.log, out);
+            let log = profile.log.clone();
+            self.profile = None;
+            self.status = format!("帧耗时已写入 {}", log.display());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        ctx.request_repaint();
+    }
+
     /// 自检截图：等界面稳定几帧 → 请求一张截图 → 回调里写 PNG 并关窗。
     ///
     /// 用 egui 自己的截图通道（`Context::request_screenshot`），不依赖窗口是否在最前，

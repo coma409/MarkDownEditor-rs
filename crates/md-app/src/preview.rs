@@ -23,6 +23,8 @@ pub struct PreviewCtx<'a> {
     pub base_dir: Option<PathBuf>,
     /// 预览区内容宽度（点）。由调用方给定，避免 ScrollArea 内部宽度语义摇摆。
     pub width: f32,
+    /// 正在"只测尺寸"：公式只算排版尺寸，不光栅化（省掉测量阶段的重复开销）
+    pub measuring: bool,
 }
 
 impl PreviewCtx<'_> {
@@ -39,13 +41,235 @@ impl PreviewCtx<'_> {
     }
 }
 
-/// 渲染整份文档。
-pub fn show(ui: &mut egui::Ui, blocks: &[Block], cx: &mut PreviewCtx<'_>) {
-    ui.spacing_mut().item_spacing.y = 6.0;
-    for block in blocks {
-        block_ui(ui, block, cx, 0);
+/// 预览的高度缓存：渐进式测量 + 只绘制可见块。
+///
+/// 旧做法每帧把所有块排一遍——1.4 MB 的笔记要 400+ ms/帧。现在：
+/// * **绘制**只走视口附近的十来块；
+/// * **测量**先给个估算值把滚动范围撑起来，再按帧限时（默认 8 ms）逐步测准，
+///   视口内的块则优先当场测——滚动不会出现空白。
+/// 测量导致视口上方高度变化时，返回锚定增量给调用方补偿滚动位置，避免画面跳动。
+#[derive(Default)]
+pub struct LayoutCache {
+    revision: u64,
+    width: f32,
+    heights: Vec<f32>,
+    measured: Vec<bool>,
+    offsets: Vec<f32>,
+    total: f32,
+    dirty: bool,
+}
+
+impl LayoutCache {
+    pub fn invalidate(&mut self) {
+        self.revision = u64::MAX;
     }
-    ui.add_space(40.0);
+
+    fn reset(&mut self, blocks: &[Block], theme: &Theme, width: f32, revision: u64) {
+        self.heights = blocks
+            .iter()
+            .map(|block| estimate_height(block, theme, width))
+            .collect();
+        self.measured = vec![false; blocks.len()];
+        self.offsets = vec![0.0; blocks.len() + 1];
+        self.total = 0.0;
+        self.revision = revision;
+        self.width = width;
+        self.dirty = true;
+    }
+
+    fn reindex(&mut self) {
+        let mut sum = 0.0;
+        self.offsets[0] = 0.0;
+        for (index, height) in self.heights.iter().enumerate() {
+            sum += *height;
+            self.offsets[index + 1] = sum;
+        }
+        self.total = sum;
+        self.dirty = false;
+    }
+
+    /// 二分查第一个 `offset >= target` 的块序号。
+    fn block_at(&self, target: f32) -> usize {
+        let mut low = 0usize;
+        let mut high = self.heights.len();
+        while low < high {
+            let mid = (low + high) / 2;
+            if self.offsets[mid + 1] <= target {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low.min(self.heights.len().saturating_sub(1))
+    }
+}
+
+/// 估算块高度（只为撑起滚动范围，测量后会替换成真值）。
+fn estimate_height(block: &Block, theme: &Theme, width: f32) -> f32 {
+    let line = theme.body_px * 1.55;
+    let chars_per_line = (width / (theme.body_px * 0.62)).max(8.0);
+    let text_lines = |count: usize| ((count as f32 / chars_per_line).ceil()).max(1.0);
+    match block {
+        Block::Heading { level, .. } => {
+            theme.heading_px(*level) * 1.5 + if *level >= 3 { 10.0 } else { 18.0 }
+        }
+        Block::Paragraph { inlines } => {
+            let chars = md_core::inlines_text(inlines).chars().count();
+            text_lines(chars) * line + 6.0
+        }
+        Block::Code { code, .. } => {
+            let lines = code.lines().count() as f32;
+            lines * theme.code_px * 1.45 + 52.0
+        }
+        Block::Quote { blocks } => blocks
+            .iter()
+            .map(|inner| estimate_height(inner, theme, width - 28.0))
+            .sum::<f32>()
+            + 20.0,
+        Block::List { items, .. } => items
+            .iter()
+            .map(|item| {
+                item.blocks
+                    .iter()
+                    .map(|inner| estimate_height(inner, theme, width - 24.0))
+                    .sum::<f32>()
+                    .max(line)
+            })
+            .sum::<f32>()
+            + 8.0,
+        Block::Table { rows, header, .. } => {
+            (rows.len() + usize::from(!header.is_empty())) as f32 * 32.0 + 16.0
+        }
+        Block::Math { .. } => theme.math_px * 3.2 + 8.0,
+        Block::Image { .. } => 220.0,
+        Block::Rule => 25.0,
+        Block::RawHtml { html } => text_lines(html.chars().count() / 2) * line,
+    }
+}
+
+/// 每帧给"补测"留的时间预算（毫秒）。
+const MEASURE_BUDGET_MS: f32 = 8.0;
+
+/// 渲染整份文档（虚拟化 + 渐进测量），返回滚动锚定增量。
+pub fn show(
+    ui: &mut egui::Ui,
+    blocks: &[Block],
+    cx: &mut PreviewCtx<'_>,
+    cache: &mut LayoutCache,
+    revision: u64,
+) -> f32 {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let width = cx.width;
+    let stale = cache.revision != revision
+        || (cache.width - width).abs() > 0.5
+        || cache.heights.len() != blocks.len();
+    if stale {
+        cache.reset(blocks, cx.theme, width, revision);
+    }
+    if cache.dirty {
+        cache.reindex();
+    }
+    if blocks.is_empty() {
+        return 0.0;
+    }
+
+    const FOOTER: f32 = 40.0;
+    let (full_rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, (cache.total + FOOTER).max(1.0)),
+        egui::Sense::hover(),
+    );
+    let clip = ui.clip_rect();
+    let margin = (clip.height() * 0.5).max(240.0);
+    let view_top = (clip.top() - full_rect.top() - margin).max(0.0);
+    let view_bottom = (clip.bottom() - full_rect.top() + margin).max(0.0);
+    let first = cache.block_at(view_top);
+    let mut last = first;
+    while last + 1 < blocks.len() && cache.offsets[last + 1] < view_bottom {
+        last += 1;
+    }
+
+    // 1) 视口（含上下各半屏）内没测过的块：当场测准
+    let anchor_before = cache.offsets[first];
+    let mut measured_any = false;
+    for index in first..=last.min(blocks.len() - 1) {
+        if !cache.measured[index] {
+            let height = measure_block(ui, &blocks[index], cx, width);
+            cache.heights[index] = height;
+            cache.measured[index] = true;
+            measured_any = true;
+        }
+    }
+    if measured_any {
+        cache.dirty = true;
+    }
+
+    // 2) 剩下的按帧限时补齐（从第一块没测过的开始）
+    let budget_start = std::time::Instant::now();
+    let mut index = 0usize;
+    let mut filled = false;
+    while index < blocks.len() {
+        if cache.measured[index] {
+            index += 1;
+            continue;
+        }
+        let height = measure_block(ui, &blocks[index], cx, width);
+        cache.heights[index] = height;
+        cache.measured[index] = true;
+        filled = true;
+        index += 1;
+        if budget_start.elapsed().as_secs_f32() * 1000.0 > MEASURE_BUDGET_MS {
+            break;
+        }
+    }
+    if filled || measured_any {
+        cache.dirty = true;
+    }
+
+    let mut anchor_delta = 0.0;
+    if cache.dirty {
+        cache.reindex();
+        // 视口上方的块变高/变矮了：把滚动位置补偿回来，画面不跳
+        let anchor_after = cache.offsets[first.min(cache.heights.len())];
+        anchor_delta = anchor_after - anchor_before;
+    }
+
+    // 3) 只画可见块
+    let mut y = cache.offsets[first];
+    for index in first..=last.min(blocks.len() - 1) {
+        let height = cache.heights[index];
+        let top = full_rect.top() + y;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(full_rect.left(), top),
+            egui::vec2(width, height),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            block_ui(ui, &blocks[index], cx, 0);
+        });
+        y += height;
+    }
+
+    // 还没测完就再来一帧（渐进补齐）
+    if cache.measured.iter().any(|done| !done) {
+        ui.ctx().request_repaint();
+    }
+    anchor_delta
+}
+
+/// 测一个块的真实高度（只排版不关心画到哪；离屏放置，绘制结果会被裁剪丢弃）。
+fn measure_block(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, width: f32) -> f32 {
+    let probe = egui::Rect::from_min_size(egui::pos2(0.0, -1.0e6), egui::vec2(width, 10.0));
+    let mut height = 0.0;
+    cx.measuring = true;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(probe), |ui| {
+        ui.set_width(width);
+        block_ui(ui, block, cx, 0);
+        height = ui.min_rect().height();
+    });
+    cx.measuring = false;
+    let height = if height.is_finite() { height.max(1.0) } else { 1.0 };
+    // 块之间原本靠 item_spacing 留 6px；现在是独立子 UI，间距记进块高度
+    height + 6.0
 }
 
 fn block_ui(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, indent: usize) {
@@ -326,6 +550,8 @@ struct TextAtom {
 
 enum AtomKind {
     Text(TextAtom),
+    /// 只测尺寸时的公式占位：尺寸真实、不生成纹理
+    Placeholder { size: egui::Vec2, ascent: f32 },
     Bitmap {
         texture: egui::TextureHandle,
         size: egui::Vec2,
@@ -345,6 +571,7 @@ impl Atom {
     fn size(&self) -> egui::Vec2 {
         match &self.kind {
             AtomKind::Text(text) => text.galley.size(),
+            AtomKind::Placeholder { size, .. } => *size,
             AtomKind::Bitmap { size, .. } => *size,
             AtomKind::Break => egui::Vec2::ZERO,
         }
@@ -353,6 +580,7 @@ impl Atom {
     fn ascent(&self) -> f32 {
         match &self.kind {
             AtomKind::Text(text) => text.galley.size().y * 0.8,
+            AtomKind::Placeholder { ascent, .. } => *ascent,
             AtomKind::Bitmap { ascent, .. } => *ascent,
             AtomKind::Break => 0.0,
         }
@@ -475,7 +703,7 @@ fn paint_flow(
                     egui::Color32::WHITE,
                 );
             }
-            AtomKind::Break => {}
+            AtomKind::Placeholder { .. } | AtomKind::Break => {}
         }
         if let Some(url) = &atom.link {
             links.push((egui::Rect::from_min_size(pos, atom.size()), url.clone()));
@@ -609,6 +837,20 @@ fn flatten_inlines_inner(
             }
             Inline::Math { tex, display } => {
                 let ppp = ui.ctx().pixels_per_point();
+                if cx.measuring {
+                    // 测量阶段不算位图：直接取 KaTeX 的排版尺寸（em）换算成点
+                    if let Some((w, h, depth)) = md_core::mathimg::measure(tex, *display) {
+                        let em = cx.theme.math_px as f64;
+                        out.push(Atom {
+                            kind: AtomKind::Placeholder {
+                                size: egui::vec2((w * em) as f32, ((h + depth) * em) as f32),
+                                ascent: (h * em) as f32,
+                            },
+                            link: link.map(str::to_string),
+                        });
+                    }
+                    continue;
+                }
                 match cx.cache.math(
                     ui.ctx(),
                     tex,
@@ -840,6 +1082,19 @@ fn handle_link_rects(ui: &egui::Ui, response: &egui::Response, links: &[(egui::R
 // ---------------------------------------------------------------------------
 
 fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCtx<'_>) {
+    if cx.measuring {
+        let em = cx.theme.math_px as f64;
+        let (width_em, height_em) = match md_core::mathimg::measure(tex, display) {
+            Some((w, h, depth)) => (w, h + depth),
+            None => (1.0, 1.2),
+        };
+        let available = cx.content_width(ui);
+        let size = egui::vec2((width_em * em) as f32, (height_em * em) as f32);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(available, size.y + 6.0), egui::Sense::hover());
+        let _ = rect;
+        return;
+    }
     let ppp = ui.ctx().pixels_per_point();
     match cx
         .cache
@@ -1243,6 +1498,80 @@ fn strip_html(html: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn theme() -> Theme {
+        Theme::default()
+    }
+
+    /// 估算高度必须对每类块都给出有限且非零的值，否则虚拟化会把块叠在一起。
+    #[test]
+    fn estimates_are_positive_and_finite() {
+        let blocks = vec![
+            Block::Heading {
+                level: 1,
+                inlines: vec![Inline::Text("标题".into())],
+            },
+            Block::Paragraph {
+                inlines: vec![Inline::Text("中文段落，用来验证估算。".repeat(20))],
+            },
+            Block::Code {
+                lang: Some("rust".into()),
+                code: (0..30).map(|i| format!("let x{i} = {i};\n")).collect(),
+            },
+            Block::Quote {
+                blocks: vec![Block::Paragraph {
+                    inlines: vec![Inline::Text("引用".into())],
+                }],
+            },
+            Block::Table {
+                aligns: vec![Align::Left, Align::Right],
+                header: vec![vec![Inline::Text("甲".into())], vec![Inline::Text("乙".into())]],
+                rows: vec![vec![vec![Inline::Text("1".into())], vec![Inline::Text("2".into())]]],
+            },
+            Block::Math {
+                tex: "a^2+b^2=c^2".into(),
+                display: true,
+            },
+            Block::Rule,
+        ];
+        for block in &blocks {
+            let height = estimate_height(block, &theme(), 900.0);
+            assert!(height.is_finite() && height > 0.0, "估算高度异常: {height}");
+        }
+    }
+
+    /// 长文本的估算应当比短文本高（提示估算确实参考了行数）。
+    #[test]
+    fn longer_paragraph_estimates_taller() {
+        let short = Block::Paragraph {
+            inlines: vec![Inline::Text("短".into())],
+        };
+        let long = Block::Paragraph {
+            inlines: vec![Inline::Text("长".repeat(2000))],
+        };
+        assert!(
+            estimate_height(&long, &theme(), 800.0) > estimate_height(&short, &theme(), 800.0)
+        );
+    }
+
+    /// 二分查找：偏移量落在最后一个块之后时不能越界。
+    #[test]
+    fn block_at_clamps_to_last_block() {
+        let mut cache = LayoutCache::default();
+        cache.heights = vec![10.0, 20.0, 30.0];
+        cache.measured = vec![true; 3];
+        cache.offsets = vec![0.0, 10.0, 30.0, 60.0];
+        cache.total = 60.0;
+        assert_eq!(cache.block_at(0.0), 0);
+        assert_eq!(cache.block_at(15.0), 1);
+        assert_eq!(cache.block_at(45.0), 2);
+        assert_eq!(cache.block_at(1.0e6), 2);
+    }
 }
 
 #[cfg(test)]

@@ -4,11 +4,12 @@
 //! `katex-native` 把 KaTeX 的 CSS 规则用字体度量算成显示列表，
 //! 再直接光栅化（预览）或写成独立 SVG（HTML 导出）。
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use katex_native::katex::KatexContext;
-use katex_native::raster::rasterize;
-use katex_native::{Color, layout};
+use katex_native::{Layout, layout};
+use resvg::tiny_skia;
+use resvg::usvg;
 
 use crate::bitmap::Bitmap;
 
@@ -16,15 +17,6 @@ use crate::bitmap::Bitmap;
 pub fn context() -> &'static KatexContext {
     static CONTEXT: OnceLock<KatexContext> = OnceLock::new();
     CONTEXT.get_or_init(KatexContext::default)
-}
-
-fn color(fg: (u8, u8, u8)) -> Color {
-    Color {
-        r: fg.0,
-        g: fg.1,
-        b: fg.2,
-        a: 255,
-    }
 }
 
 fn css_color(fg: (u8, u8, u8)) -> String {
@@ -133,6 +125,90 @@ fn decode_one(text: &str) -> Option<(String, usize)> {
     Some((decoded.to_string(), consumed))
 }
 
+
+/// 公式光栅化结果。
+struct Raster {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    baseline: f32,
+}
+
+/// 渲染公式用的字体库：KaTeX 自带字体 + **系统字体**。
+///
+/// `katex-native` 自带的 `raster::svg_options()` 只注册了 KaTeX 那 20 个字体文件，
+/// 而 KaTeX 字体里没有 CJK 字形，所以 `$\text{中文}$` 这类公式会排出一片空白。
+/// 这里把系统字体也加进同一个库：usvg 0.50 在缺失字形时会**逐字形回退**
+/// （见 `usvg::text::FontResolver::select_fallback`），中文就由微软雅黑之类的字体补上。
+fn svg_options() -> &'static usvg::Options<'static> {
+    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        for file in katex_native::FONTS {
+            db.push_face_info(usvg::fontdb::FaceInfo {
+                id: usvg::fontdb::ID::dummy(),
+                source: usvg::fontdb::Source::Binary(Arc::new(file.data)),
+                index: 0,
+                families: vec![(
+                    file.font.family.name().to_owned(),
+                    usvg::fontdb::Language::English_UnitedStates,
+                )],
+                post_script_name: file.postscript_name(),
+                style: if file.font.italic {
+                    usvg::fontdb::Style::Italic
+                } else {
+                    usvg::fontdb::Style::Normal
+                },
+                weight: if file.font.bold {
+                    usvg::fontdb::Weight::BOLD
+                } else {
+                    usvg::fontdb::Weight::NORMAL
+                },
+                stretch: usvg::fontdb::Stretch::Normal,
+                monospaced: false,
+            });
+        }
+        // 系统字体（CJK 兜底）：`C:\Windows\Fonts` 扫一次，结果常驻
+        db.load_system_fonts();
+        usvg::Options {
+            fontdb: Arc::new(db),
+            ..usvg::Options::default()
+        }
+    })
+}
+
+/// 公式 → 位图（等价于 `katex_native::raster::rasterize`，但带系统字体回退）。
+fn rasterize(laid_out: &Layout, px_per_em: f64, fg: (u8, u8, u8)) -> Option<Raster> {
+    let css = css_color(fg);
+    // 与 katex-native 的做法一致：编号（tag）不参与正文位图
+    let source = if laid_out.tag.is_some() {
+        let body = Layout {
+            tag: None,
+            ..laid_out.clone()
+        };
+        katex_native::svg::to_svg(&body, px_per_em, &css)
+    } else {
+        katex_native::svg::to_svg(laid_out, px_per_em, &css)
+    };
+    let tree = usvg::Tree::from_str(&source, svg_options()).ok()?;
+    let size = tree.size().to_int_size();
+    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
+    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    Some(Raster {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        rgba: pixmap
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let pixel = pixel.demultiply();
+                [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+            })
+            .collect(),
+        baseline: (laid_out.height * px_per_em) as f32,
+    })
+}
+
 /// 把 TeX 公式排好版并光栅化为位图。
 ///
 /// * `px_per_em` —— 1em 对应多少像素（一般取当前字号的像素值）
@@ -143,13 +219,13 @@ pub fn render(tex: &str, display: bool, px_per_em: f64, fg: (u8, u8, u8)) -> Res
         return Err("空公式".to_string());
     }
     let laid_out = layout(context(), &tex, display).map_err(|err| format!("公式解析失败：{err}"))?;
-    let raster = rasterize(&laid_out, px_per_em, color(fg)).ok_or_else(|| "公式为空".to_string())?;
+    let raster = rasterize(&laid_out, px_per_em, fg).ok_or_else(|| "公式为空".to_string())?;
     Ok(Bitmap {
         width: raster.width,
         height: raster.height,
         rgba: raster.rgba,
         premultiplied: false,
-        baseline: Some(raster.baseline as f32),
+        baseline: Some(raster.baseline),
     })
 }
 
@@ -218,6 +294,20 @@ mod tests {
     fn measures_formula() {
         let (width, height, depth) = measure("x", false).expect("应能量出尺寸");
         assert!(width > 0.0 && height > 0.0 && depth >= 0.0);
+    }
+
+    /// 公式里夹杂中文（KaTeX 字体没有 CJK 字形，必须靠系统字体回退补上）。
+    #[test]
+    fn renders_cjk_inside_formula() {
+        let bitmap = render(r"\text{中文} + \frac{1}{2}", false, 20.0, (0, 0, 0))
+            .expect("带中文的公式应能渲染");
+        assert!(bitmap.width > 20, "宽度异常: {}", bitmap.width);
+        let dark = bitmap.rgba.chunks(4).filter(|pixel| pixel[3] > 40).count();
+        assert!(dark > 50, "几乎没有画出像素（字形缺失）：{dark}");
+        // 纯中文公式也要有像素（早先会是一片空白）
+        let only_cjk = render(r"\text{速度}", false, 20.0, (0, 0, 0)).expect("纯中文公式应能渲染");
+        let dark_cjk = only_cjk.rgba.chunks(4).filter(|pixel| pixel[3] > 40).count();
+        assert!(dark_cjk > 30, "纯中文公式没画出字形：{dark_cjk}");
     }
 
     #[test]

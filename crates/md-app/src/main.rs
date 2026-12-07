@@ -13,6 +13,27 @@ mod fonts;
 mod preview;
 
 fn main() -> eframe::Result<()> {
+    // release 版没有控制台（windows_subsystem = "windows"），panic 会无声无息；
+    // 把 panic 落到临时目录的日志里，排查时不至于两眼一抹黑。
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = std::env::temp_dir().join("md-app-panic.log");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = match info.payload().downcast_ref::<&str>() {
+            Some(text) => (*text).to_string(),
+            None => match info.payload().downcast_ref::<String>() {
+                Some(text) => text.clone(),
+                None => "（无法读取 panic 信息）".to_string(),
+            },
+        };
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let _ = std::fs::write(&path, format!("{location}\n{message}\n\n{backtrace}\n"));
+        default_hook(info);
+    }));
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
