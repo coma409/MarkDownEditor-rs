@@ -69,3 +69,38 @@ A --> B
         assert!(html.contains("main"));
     }
 }
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::parse;
+
+    #[test]
+    fn same_content_same_fingerprint() {
+        let a = parse("段落一\n\n## 标题\n\n```rust\nlet x = 1;\n```\n");
+        let b = parse("段落一\n\n## 标题\n\n```rust\nlet x = 1;\n```\n");
+        let fa: Vec<u64> = a.iter().map(|block| block.fingerprint()).collect();
+        let fb: Vec<u64> = b.iter().map(|block| block.fingerprint()).collect();
+        assert_eq!(fa, fb, "相同内容必须得到相同指纹");
+    }
+
+    #[test]
+    fn changed_block_changes_only_its_fingerprint() {
+        let a = parse("第一段\n\n第二段\n\n第三段\n");
+        let b = parse("第一段\n\n第二段改了\n\n第三段\n");
+        let fa: Vec<u64> = a.iter().map(|block| block.fingerprint()).collect();
+        let fb: Vec<u64> = b.iter().map(|block| block.fingerprint()).collect();
+        assert_eq!(fa[0], fb[0], "第一段没变，指纹应一致");
+        assert_ne!(fa[1], fb[1], "第二段变了，指纹应变化");
+        assert_eq!(fa[2], fb[2], "第三段没变，指纹应一致");
+    }
+
+    #[test]
+    fn fingerprint_sees_code_and_math_changes() {
+        let a = parse("```rust\nlet x = 1;\n```\n");
+        let b = parse("```rust\nlet x = 2;\n```\n");
+        assert_ne!(a[0].fingerprint(), b[0].fingerprint());
+        let c = parse("$a^2$\n");
+        let d = parse("$a^3$\n");
+        assert_ne!(c[0].fingerprint(), d[0].fingerprint());
+    }
+}

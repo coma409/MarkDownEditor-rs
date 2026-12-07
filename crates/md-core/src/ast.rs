@@ -147,6 +147,142 @@ pub fn inlines_text(inlines: &[Inline]) -> String {
     out
 }
 
+
+impl Block {
+    /// 块的"内容指纹"：同样的 Markdown 内容得到同样的值。
+    ///
+    /// 用途是**编辑后的增量重排**：一次改动只影响少数块，其余块的高度缓存可以继续用；
+    /// 靠指纹比对找出"没变的前缀/后缀"，就不用每次敲字都把整篇重新测量一遍。
+    /// 只哈希影响高度的内容（文本、代码、表格、层级），不追求密码学强度。
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash_into(&mut hasher);
+        hasher.finish()
+    }
+
+    fn hash_into<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        use std::hash::Hash;
+        match self {
+            Block::Heading { level, inlines } => {
+                0u8.hash(hasher);
+                level.hash(hasher);
+                hash_inlines(inlines, hasher);
+            }
+            Block::Paragraph { inlines } => {
+                1u8.hash(hasher);
+                hash_inlines(inlines, hasher);
+            }
+            Block::Code { lang, code } => {
+                2u8.hash(hasher);
+                lang.hash(hasher);
+                code.hash(hasher);
+            }
+            Block::Quote { blocks } => {
+                3u8.hash(hasher);
+                for inner in blocks {
+                    inner.hash_into(hasher);
+                }
+            }
+            Block::List {
+                ordered,
+                start,
+                tight,
+                items,
+            } => {
+                4u8.hash(hasher);
+                ordered.hash(hasher);
+                start.hash(hasher);
+                tight.hash(hasher);
+                for item in items {
+                    item.checked.hash(hasher);
+                    for inner in &item.blocks {
+                        inner.hash_into(hasher);
+                    }
+                }
+            }
+            Block::Table {
+                aligns,
+                header,
+                rows,
+            } => {
+                5u8.hash(hasher);
+                aligns.len().hash(hasher);
+                for cell in header {
+                    hash_inlines(cell, hasher);
+                }
+                for row in rows {
+                    for cell in row {
+                        hash_inlines(cell, hasher);
+                    }
+                }
+            }
+            Block::Math { tex, display } => {
+                6u8.hash(hasher);
+                tex.hash(hasher);
+                display.hash(hasher);
+            }
+            Block::Image { url, title, alt } => {
+                7u8.hash(hasher);
+                url.hash(hasher);
+                title.hash(hasher);
+                alt.hash(hasher);
+            }
+            Block::Rule => 8u8.hash(hasher),
+            Block::RawHtml { html } => {
+                9u8.hash(hasher);
+                html.hash(hasher);
+            }
+        }
+    }
+}
+
+fn hash_inlines<H: std::hash::Hasher>(inlines: &[Inline], hasher: &mut H) {
+    use std::hash::Hash;
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => {
+                0u8.hash(hasher);
+                text.hash(hasher);
+            }
+            Inline::Code(code) => {
+                1u8.hash(hasher);
+                code.hash(hasher);
+            }
+            Inline::Emph(children) => {
+                2u8.hash(hasher);
+                hash_inlines(children, hasher);
+            }
+            Inline::Strong(children) => {
+                3u8.hash(hasher);
+                hash_inlines(children, hasher);
+            }
+            Inline::Strike(children) => {
+                4u8.hash(hasher);
+                hash_inlines(children, hasher);
+            }
+            Inline::Link { url, children } => {
+                5u8.hash(hasher);
+                url.hash(hasher);
+                hash_inlines(children, hasher);
+            }
+            Inline::Image { url, title, alt } => {
+                6u8.hash(hasher);
+                url.hash(hasher);
+                title.hash(hasher);
+                alt.hash(hasher);
+            }
+            Inline::Math { tex, display } => {
+                7u8.hash(hasher);
+                tex.hash(hasher);
+                display.hash(hasher);
+            }
+            Inline::SoftBreak => 8u8.hash(hasher),
+            Inline::HardBreak => 9u8.hash(hasher),
+        }
+    }
+}
+
 /// 代码块的语言标识（小写、去空白）。
 pub fn code_lang(lang: &Option<String>) -> Option<String> {
     lang.as_ref()

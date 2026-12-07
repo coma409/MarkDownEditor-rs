@@ -54,6 +54,8 @@ pub struct LayoutCache {
     width: f32,
     heights: Vec<f32>,
     measured: Vec<bool>,
+    /// 每块的内容指纹：编辑后据此找出"没变的前缀/后缀"，只重排中间那段
+    fingerprints: Vec<u64>,
     offsets: Vec<f32>,
     total: f32,
     dirty: bool,
@@ -64,12 +66,66 @@ impl LayoutCache {
         self.revision = u64::MAX;
     }
 
+    /// 编辑后的**增量**重建：公共前缀/后缀沿用旧高度，只有中间变动的块重新估算。
+    ///
+    /// 这一条很关键：整篇重置会让预览的滚动范围瞬间变样（全变估算值），
+    /// 用户敲一个字就能看到右半边"整窗乱滚"。
+    fn rebase(&mut self, blocks: &[Block], theme: &Theme, width: f32, revision: u64) {
+        let new_fingerprints: Vec<u64> = blocks.iter().map(Block::fingerprint).collect();
+        let old_len = self.fingerprints.len();
+        if old_len != self.heights.len() || old_len == 0 || (self.width - width).abs() > 0.5 {
+            self.reset(blocks, theme, width, revision);
+            return;
+        }
+        // 公共前缀
+        let mut prefix = 0;
+        while prefix < new_fingerprints.len()
+            && prefix < old_len
+            && new_fingerprints[prefix] == self.fingerprints[prefix]
+        {
+            prefix += 1;
+        }
+        // 公共后缀（不与前缀重叠）
+        let mut suffix = 0;
+        while suffix + prefix < new_fingerprints.len()
+            && suffix + prefix < old_len
+            && new_fingerprints[new_fingerprints.len() - 1 - suffix]
+                == self.fingerprints[old_len - 1 - suffix]
+        {
+            suffix += 1;
+        }
+
+        let mut heights = Vec::with_capacity(new_fingerprints.len());
+        let mut measured = Vec::with_capacity(new_fingerprints.len());
+        heights.extend_from_slice(&self.heights[..prefix]);
+        measured.extend_from_slice(&self.measured[..prefix]);
+        for block in &blocks[prefix..blocks.len() - suffix] {
+            heights.push(estimate_height(block, theme, width));
+            measured.push(false);
+        }
+        for index in 0..suffix {
+            let old_index = old_len - suffix + index;
+            heights.push(self.heights[old_index]);
+            measured.push(self.measured[old_index]);
+        }
+
+        self.heights = heights;
+        self.measured = measured;
+        self.fingerprints = new_fingerprints;
+        self.offsets = vec![0.0; self.heights.len() + 1];
+        self.total = 0.0;
+        self.revision = revision;
+        self.width = width;
+        self.dirty = true;
+    }
+
     fn reset(&mut self, blocks: &[Block], theme: &Theme, width: f32, revision: u64) {
         self.heights = blocks
             .iter()
             .map(|block| estimate_height(block, theme, width))
             .collect();
         self.measured = vec![false; blocks.len()];
+        self.fingerprints = blocks.iter().map(Block::fingerprint).collect();
         self.offsets = vec![0.0; blocks.len() + 1];
         self.total = 0.0;
         self.revision = revision;
@@ -157,20 +213,22 @@ pub fn show(
     cx: &mut PreviewCtx<'_>,
     cache: &mut LayoutCache,
     revision: u64,
-) -> f32 {
+) -> PreviewFrame {
     ui.spacing_mut().item_spacing.y = 6.0;
     let width = cx.width;
-    let stale = cache.revision != revision
-        || (cache.width - width).abs() > 0.5
-        || cache.heights.len() != blocks.len();
-    if stale {
+    let width_changed = (cache.width - width).abs() > 0.5;
+    if width_changed && cache.revision != u64::MAX {
+        // 宽度变了，所有块的高度都得重算
         cache.reset(blocks, cx.theme, width, revision);
+    } else if cache.revision != revision {
+        // 内容变了：增量重建，别把整篇的测量结果都丢掉
+        cache.rebase(blocks, cx.theme, width, revision);
     }
     if cache.dirty {
         cache.reindex();
     }
     if blocks.is_empty() {
-        return 0.0;
+        return PreviewFrame { anchor_delta: 0.0, first_block: 0 };
     }
 
     const FOOTER: f32 = 40.0;
@@ -253,7 +311,18 @@ pub fn show(
     if cache.measured.iter().any(|done| !done) {
         ui.ctx().request_repaint();
     }
-    anchor_delta
+    PreviewFrame {
+        anchor_delta,
+        first_block: first,
+    }
+}
+
+/// 一帧的预览输出（供调用方做滚动补偿与自检）。
+pub struct PreviewFrame {
+    /// 测量让视口上方变高/变矮时，需要补偿的滚动量
+    pub anchor_delta: f32,
+    /// 视口顶部的块序号——"编辑后画面有没有乱跳"就看它稳不稳
+    pub first_block: usize,
 }
 
 /// 测一个块的真实高度（只排版不关心画到哪；离屏放置，绘制结果会被裁剪丢弃）。
@@ -1711,5 +1780,104 @@ mod tests {
     fn strips_html_tags() {
         assert_eq!(strip_html("<div align=\"center\">你好<br/>世界</div>"), "你好\n世界");
         assert_eq!(strip_html("<div><img src=\"a.png\"></div>"), "");
+    }
+}
+
+#[cfg(test)]
+mod rebase_tests {
+    use super::*;
+
+    fn theme() -> Theme {
+        Theme::default()
+    }
+
+    fn md(paragraphs: usize) -> String {
+        (0..paragraphs)
+            .map(|index| format!("第 {index} 段：一些用于测量高度的中文内容。\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 把所有块"假装已经量过"，高度设成可辨识的值
+    fn fill_measured(cache: &mut LayoutCache) {
+        for index in 0..cache.heights.len() {
+            cache.heights[index] = 100.0 + index as f32;
+            cache.measured[index] = true;
+        }
+        cache.reindex();
+    }
+
+    #[test]
+    fn editing_one_block_only_invalidates_that_block() {
+        let before = md(30);
+        let blocks = md_core::parse(&before);
+        let mut cache = LayoutCache::default();
+        cache.reset(&blocks, &theme(), 800.0, 1);
+        fill_measured(&mut cache);
+        let total_before = cache.total;
+
+        let after = before.replace("第 10 段", "第 10 段（改过）");
+        let blocks2 = md_core::parse(&after);
+        cache.rebase(&blocks2, &theme(), 800.0, 2);
+
+        let unmeasured = cache.measured.iter().filter(|done| !**done).count();
+        assert_eq!(unmeasured, 1, "只有被改动的块需要重新测量");
+        assert!(
+            (cache.heights[0] - 100.0).abs() < 0.01,
+            "前面的块高度应当原样保留"
+        );
+        assert!(
+            (cache.heights[29] - 129.0).abs() < 0.01,
+            "后面的块高度也应当保留"
+        );
+        // 总量变化只来自那一块（估算值 vs 原值），不应整篇重置成估算值
+        cache.reindex();
+        assert!(
+            (cache.total - total_before).abs() < 400.0,
+            "总高度不应整篇跳变：{} vs {}",
+            cache.total,
+            total_before
+        );
+    }
+
+    #[test]
+    fn appending_a_block_keeps_existing_measurements() {
+        let before = md(20);
+        let blocks = md_core::parse(&before);
+        let mut cache = LayoutCache::default();
+        cache.reset(&blocks, &theme(), 800.0, 1);
+        fill_measured(&mut cache);
+
+        let after = format!("{before}\n尾部新增的一段\n");
+        let blocks2 = md_core::parse(&after);
+        assert_eq!(blocks2.len(), 21, "应当多出一个块");
+        cache.rebase(&blocks2, &theme(), 800.0, 2);
+        let unmeasured = cache.measured.iter().filter(|done| !**done).count();
+        assert_eq!(unmeasured, 1, "只有新增的那一块需要测量");
+    }
+
+    #[test]
+    fn width_change_forces_full_remeasure() {
+        let blocks = md_core::parse(&md(10));
+        let mut cache = LayoutCache::default();
+        cache.reset(&blocks, &theme(), 800.0, 1);
+        fill_measured(&mut cache);
+        // 宽度变了，高度全部作废
+        cache.reset(&blocks, &theme(), 500.0, 2);
+        assert!(cache.measured.iter().all(|done| !done));
+    }
+
+    #[test]
+    fn deleting_the_only_changed_block_still_works() {
+        let before = md(8);
+        let blocks = md_core::parse(&before);
+        let mut cache = LayoutCache::default();
+        cache.reset(&blocks, &theme(), 800.0, 1);
+        fill_measured(&mut cache);
+        let after = before.replace("第 3 段：一些用于测量高度的中文内容。\n", "");
+        let blocks2 = md_core::parse(&after);
+        cache.rebase(&blocks2, &theme(), 800.0, 2);
+        assert_eq!(cache.heights.len(), blocks2.len());
+        assert!(cache.heights.iter().all(|height| height.is_finite()));
     }
 }
