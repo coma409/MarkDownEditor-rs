@@ -63,6 +63,7 @@ cargo run -p md-cli -- diagram plantuml 图.puml -o 图.svg
 
 ```powershell
 md-app.exe 大文件.md --profile 200 "%TEMP%\frame.csv"   # 输出每帧 total/editor/preview 耗时
+md-app.exe 大文件.md --scroll 12000 --screenshot "%TEMP%\shot.png"   # 滚到 12000px 再自截，验证深处渲染
 ```
 
 ## 公式里的中文（CJK）

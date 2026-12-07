@@ -121,6 +121,8 @@ pub struct MdApp {
     /// 上一帧里编辑区 / 预览区各自的耗时（毫秒），自检用
     last_editor_ms: f32,
     last_preview_ms: f32,
+    /// 自检截图时先用这个偏移滚动预览（`--scroll <像素>`），验证深处渲染
+    shot_scroll: Option<f32>,
 }
 
 /// 帧耗时自检状态。
@@ -156,9 +158,15 @@ impl MdApp {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         let mut shot = None;
         let mut profile = None;
+        let mut scroll_to: Option<f32> = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
         let mut index = 0;
         while index < argv.len() {
+            if argv[index] == "--scroll" {
+                scroll_to = argv.get(index + 1).and_then(|value| value.parse::<f32>().ok());
+                index += 2;
+                continue;
+            }
             if argv[index] == "--profile" {
                 let frames = argv
                     .get(index + 1)
@@ -221,6 +229,7 @@ impl MdApp {
             profile,
             last_editor_ms: 0.0,
             last_preview_ms: 0.0,
+            shot_scroll: scroll_to,
         };
 
         if cli_files.is_empty() {
@@ -467,6 +476,10 @@ impl MdApp {
 
         let autorender = self.autorender;
         let force_editor = self.sync.force_editor.take();
+        if let Some(offset) = self.shot_scroll.take() {
+            self.tabs[index].scroll_preview = offset;
+            self.sync.force_preview = Some(offset);
+        }
         let mut editor_metrics = (0.0f32, 0.0f32);
         let mut edited = false;
         let split_width = (ui.available_width() * 0.5 - 12.0).max(240.0);
