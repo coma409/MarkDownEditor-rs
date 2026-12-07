@@ -15,3 +15,7 @@ md-core.workspace = true
 eframe.workspace = true
 rfd.workspace = true
 image.workspace = true
+
+[build-dependencies]
+# 把图标与版本信息写进 exe 资源（Windows 资源管理器/任务栏显示用）
+winres = "0.1"

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon/icon-256.png" width="112" alt="图标">
+</p>
+
 # Rust Markdown 编辑器
 
 [![release](https://img.shields.io/github/v/release/coma409/MarkDownEditor-rs?label=release)](https://github.com/coma409/MarkDownEditor-rs/releases/latest)

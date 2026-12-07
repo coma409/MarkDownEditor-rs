@@ -39,7 +39,8 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title("Rust Markdown 编辑器"),
+            .with_title("Rust Markdown 编辑器")
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -47,4 +48,29 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(app::MdApp::new(cc)))),
     )
+}
+
+/// 任务栏/标题栏用的图标（编译期嵌入 256px PNG，运行时解码成 egui 图标）。
+///
+/// exe 文件本身的图标由 `build.rs` + `assets/icon/icon.ico` 负责，两者是同源的：
+/// 都来自 `assets/icon/icon-1024.png` 的缩放结果。
+fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    const PNG: &[u8] = include_bytes!("../../../assets/icon/icon-256.png");
+    let icon = image::load_from_memory(PNG)
+        .ok()
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            eframe::egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        })
+        .unwrap_or_else(|| eframe::egui::IconData {
+            rgba: vec![0; 4 * 32 * 32],
+            width: 32,
+            height: 32,
+        });
+    std::sync::Arc::new(icon)
 }
