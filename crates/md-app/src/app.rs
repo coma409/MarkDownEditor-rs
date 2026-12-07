@@ -186,6 +186,16 @@ pub struct MdApp {
     sim_scroll_editor: Option<f32>,
     /// 自检：模拟"用户把编辑区滚到第 N 行"
     sim_user_editor: Option<usize>,
+    /// 自检：在第 N 帧关闭查找面板（复现"关闭后编辑器回滚"）
+    close_find_at: Option<u32>,
+    /// 应用自己的帧计数器（自检用，与 --profile 的计数无关）
+    frame_no: u32,
+    /// 上一帧查找面板是否开着（开/关会改变两侧宽度 → 触发重排，不能算用户滚动）
+    prev_find_open: bool,
+    /// 本帧是否有真实用户输入（滚动/拖动/按键）——只有这类帧才允许触发滚动联动
+    input_active: bool,
+    /// 自检用：模拟用户滚动的下一帧，把"这算用户输入"传给 panes
+    sim_input: bool,
     /// 自检：模拟"用户把预览滚到第 N 行"
     sim_user_preview: Option<usize>,
     /// 自检：(是否编辑区, 目标行号)——下一帧直接落位，但不当成程序化滚动
@@ -229,6 +239,7 @@ impl MdApp {
         let mut sim_edit: Option<u32> = None;
         let mut sim_scroll_editor: Option<f32> = None;
         let mut sim_user_editor: Option<usize> = None;
+    let mut close_find_at: Option<u32> = None;
         let mut sim_user_preview: Option<usize> = None;
         let mut trace_path: Option<PathBuf> = None;
         let mut cli_files: Vec<PathBuf> = Vec::new();
@@ -281,6 +292,12 @@ impl MdApp {
                 // 自检：查找面板以"替换"形态打开
                 show_replace_panel = true;
                 index += 1;
+                continue;
+            }
+            if argv[index] == "--find-close-at" {
+                // 自检：到第 N 帧自动关闭查找面板
+                close_find_at = argv.get(index + 1).and_then(|v| v.parse::<u32>().ok());
+                index += 2;
                 continue;
             }
             if argv[index] == "--find-hit" {
@@ -358,6 +375,11 @@ impl MdApp {
             sim_edit_in: None,
             sim_scroll_editor: None,
             sim_user_editor: None,
+        close_find_at: None,
+        frame_no: 0,
+        prev_find_open: false,
+        input_active: false,
+        sim_input: false,
             sim_user_preview: None,
             sim_scroll_to: None,
             trace: None,
@@ -388,6 +410,9 @@ impl MdApp {
         }
         if let Some(line) = sim_user_preview {
             app.sim_user_preview = Some(line);
+        }
+        if let Some(at) = close_find_at {
+            app.close_find_at = Some(at);
         }
         if show_replace_panel {
             app.show_replace = true;
@@ -624,6 +649,9 @@ impl MdApp {
     }
 
     fn panes(&mut self, ui: &mut egui::Ui) {
+        // 本帧是否算"用户在滚动本侧"：真实输入（滚轮/拖动/按键），或自检里的模拟滚动
+        let user_input = self.input_active || self.sim_input;
+        self.sim_input = false;
         let ctx = ui.ctx().clone();
         if self.tabs.is_empty() {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -795,7 +823,7 @@ impl MdApp {
             let line_changed = editor_top_line != self.sync.prev_editor_line;
             self.sync.prev_editor_line = editor_top_line;
             // 用户滚动 = 滚动量变了、顶部行号也变了、且不是我们程序化挪的
-            if !forced_editor && moved && line_changed && self.sync.hold == 0 {
+            if !forced_editor && moved && line_changed && self.sync.hold == 0 && user_input {
                 self.sync.editor_scrolled(editor_top_line);
             }
         }
@@ -889,7 +917,7 @@ impl MdApp {
             self.sync.prev_preview_offset = preview_offset;
             let line_changed = line != self.sync.prev_preview_line;
             self.sync.prev_preview_line = line;
-            if !forced_preview && line_changed && self.sync.hold == 0 {
+            if !forced_preview && line_changed && self.sync.hold == 0 && user_input {
                 self.sync.preview_scrolled(line);
             }
         }
@@ -1240,6 +1268,33 @@ impl eframe::App for MdApp {
         self.menu_bar(ui, &mut actions);
         self.tab_bar(ui, &mut actions);
         self.status_bar(ui);
+        self.frame_no = self.frame_no.saturating_add(1);
+        // 面板开关会让编辑器/预览的宽度变一次，从而整片重排——重排会改变
+        // "视口顶部是哪个块/哪一行"，这不是用户在滚动。这里把它和输入状态一起算清楚，
+        // 避免"关掉查找面板，编辑区被预览按新布局拽走"这类假联动。
+        let find_open = self.show_find || self.show_replace;
+        if find_open != self.prev_find_open {
+            self.prev_find_open = find_open;
+            self.sync.hold = 6;
+            self.sync.editor_to_px = None;
+            self.sync.preview_to_px = None;
+            self.sync.editor_to_line = None;
+            self.sync.preview_to_line = None;
+        }
+        self.input_active = ctx.input(|i| {
+            i.smooth_scroll_delta.y.abs() > 0.0
+                || i.pointer.any_down()
+                || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))
+        });
+        // 自检：到点关闭查找面板
+        if let Some(at) = self.close_find_at.take() {
+            if self.frame_no >= at {
+                self.show_find = false;
+                self.show_replace = false;
+            } else {
+                self.close_find_at = Some(at);
+            }
+        }
         // 查找面板是停靠式（右侧），必须在编辑器/预览面板之前创建，布局才分得开
         self.find_panel(ui);
         let panes_start = std::time::Instant::now();
@@ -1251,10 +1306,12 @@ impl eframe::App for MdApp {
         // 让"滚动量变化 → 联动"这条真实链路自己去跑。
         if let Some(line) = self.sim_user_editor.take() {
             self.sim_scroll_to = Some((true, line));
+            self.sim_input = true;
             ctx.request_repaint();
         }
         if let Some(line) = self.sim_user_preview.take() {
             self.sim_scroll_to = Some((false, line));
+            self.sim_input = true;
             ctx.request_repaint();
         }
 

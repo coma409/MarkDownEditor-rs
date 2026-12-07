@@ -251,33 +251,24 @@ pub fn show(
         return output;
     }
     let title = if *show_replace { "替换" } else { "查找" };
-    egui::Panel::right("find-panel")
+    // 停靠在**底部**（与 VNote 一致）：占满整个窗口宽度，一行能显示完整上下文；
+    // 也不像右侧停靠那样把编辑/预览挤窄。
+    egui::Panel::bottom("find-panel")
         .resizable(true)
-        .default_size(400.0)
-        .min_size(320.0)
-        .max_size(640.0)
+        .default_size(190.0)
+        .min_size(96.0)
+        .max_size(520.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(title).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("关闭").on_hover_text("Esc").clicked() {
-                        output.close = true;
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label("查找：");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut state.query)
-                        .desired_width(240.0)
-                        .hint_text("输入要查找的内容"),
+                        .desired_width(200.0)
+                        .hint_text("查找"),
                 );
                 if response.changed() {
                     state.stale = true;
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(38.0);
                 if ui.checkbox(&mut state.use_regex, "正则").changed() {
                     state.stale = true;
                 }
@@ -287,16 +278,7 @@ pub fn show(
                 if ui.checkbox(&mut state.whole_word, "全字匹配").changed() {
                     state.stale = true;
                 }
-            });
-            if *show_replace {
-                ui.horizontal(|ui| {
-                    ui.label("替换为：");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.replacement).desired_width(240.0),
-                    );
-                });
-            }
-            ui.horizontal(|ui| {
+                ui.separator();
                 if ui.button("上一个").clicked() {
                     output.prev = true;
                 }
@@ -311,6 +293,12 @@ pub fn show(
                 };
                 ui.label(egui::RichText::new(label).monospace());
                 if *show_replace {
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.replacement)
+                            .desired_width(200.0)
+                            .hint_text("替换为"),
+                    );
                     if ui.button("替换").clicked() {
                         output.replace_one = true;
                     }
@@ -326,6 +314,11 @@ pub fn show(
                         output.replace_all = true;
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("关闭").on_hover_text("Esc").clicked() {
+                        output.close = true;
+                    }
+                });
             });
             if let Some(err) = &state.error {
                 ui.label(
@@ -360,7 +353,8 @@ pub fn show(
                 let row_height = ui.text_style_height(&egui::TextStyle::Small) + 6.0;
                 let total = state.rows.len();
                 let mut area = egui::ScrollArea::vertical()
-                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 8.0).max(60.0))
                     .id_salt("find-matches");
                 if let Some(index) = state.scroll_to.take() {
                     // 让当前条留在视口中部
