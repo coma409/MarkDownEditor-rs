@@ -14,7 +14,7 @@ use md_core::highlight;
 use md_core::theme::Theme;
 use md_core::{Align, Block, DiagramKind, Inline, ListItem, code_lang};
 
-use crate::assets::AssetCache;
+use crate::assets::{AssetCache, MathOutcome};
 
 /// 渲染一行所需的上下文（借用，避免与 App 的可变借用打架）。
 pub struct PreviewCtx<'a> {
@@ -493,6 +493,7 @@ fn draw_table_row(
     cx: &mut PreviewCtx<'_>,
     row_index: &mut usize,
 ) {
+    let placeholder_fill = cx.color(cx.theme.inline_code_bg);
     // 先排版再分配高度：同一行的格子统一取最高的那一格
     let mut laid_out: Vec<(Vec<Atom>, FlowLayout)> = Vec::with_capacity(cells.len());
     let mut row_height = body_size * 1.5;
@@ -535,7 +536,7 @@ fn draw_table_row(
             cell_rect.left() + padding.x + offset_x,
             cell_rect.top() + offset_y,
         );
-        paint_flow(&painter, atoms, flow, origin);
+        paint_flow(&painter, atoms, flow, origin, placeholder_fill);
     }
     let _ = row_index;
 }
@@ -684,6 +685,7 @@ fn paint_flow(
     atoms: &[Atom],
     flow: &FlowLayout,
     origin: egui::Pos2,
+    placeholder_fill: egui::Color32,
 ) -> Vec<(egui::Rect, String)> {
     let mut links = Vec::new();
     for item in &flow.items {
@@ -703,7 +705,15 @@ fn paint_flow(
                     egui::Color32::WHITE,
                 );
             }
-            AtomKind::Placeholder { .. } | AtomKind::Break => {}
+            AtomKind::Placeholder { size, .. } => {
+                // 公式渲染中：画一块淡底占位（尺寸源自 KaTeX 排版，与真图一致）
+                painter.rect_filled(
+                    egui::Rect::from_min_size(pos, *size),
+                    2.0,
+                    placeholder_fill,
+                );
+            }
+            AtomKind::Break => {}
         }
         if let Some(url) = &atom.link {
             links.push((egui::Rect::from_min_size(pos, atom.size()), url.clone()));
@@ -851,14 +861,14 @@ fn flatten_inlines_inner(
                     }
                     continue;
                 }
-                match cx.cache.math(
+                match cx.cache.math_async(
                     ui.ctx(),
                     tex,
                     *display,
                     cx.theme.math_px * ppp,
                     cx.theme.text.tuple(),
                 ) {
-                    Ok(loaded) => {
+                    MathOutcome::Ready(loaded) => {
                         let ascent = loaded.baseline.unwrap_or(loaded.size.y * 0.5);
                         out.push(Atom {
                             kind: AtomKind::Bitmap {
@@ -869,10 +879,18 @@ fn flatten_inlines_inner(
                             link: link.map(str::to_string),
                         });
                     }
+                    // 渲染中：用 KaTeX 排版给出的精确尺寸占位，结果回来不会引起跳动
+                    MathOutcome::Pending { size, ascent } => {
+                        ui.ctx().request_repaint();
+                        out.push(Atom {
+                            kind: AtomKind::Placeholder { size, ascent },
+                            link: link.map(str::to_string),
+                        });
+                    }
                     // `\left. \right.` 这类"看不见的分隔符"排出来就是空的，
                     // 这是正常结果，不该标成错误（旧版浏览器里同样是空白）
-                    Err(err) if err.contains("公式为空") => {}
-                    Err(err) => {
+                    MathOutcome::Failed(err) if err.contains("公式为空") => {}
+                    MathOutcome::Failed(err) => {
                         let format = egui::TextFormat {
                             color: cx.color(cx.theme.error),
                             ..base.clone()
@@ -1045,7 +1063,7 @@ fn paragraph_with(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, flow.height), egui::Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
-    let links = paint_flow(&painter, &atoms, &flow, rect.min);
+    let links = paint_flow(&painter, &atoms, &flow, rect.min, cx.color(cx.theme.inline_code_bg));
     handle_link_rects(ui, &response, &links);
 }
 
@@ -1098,9 +1116,9 @@ fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCt
     let ppp = ui.ctx().pixels_per_point();
     match cx
         .cache
-        .math(ui.ctx(), tex, display, cx.theme.math_px * ppp, cx.theme.text.tuple())
+        .math_async(ui.ctx(), tex, display, cx.theme.math_px * ppp, cx.theme.text.tuple())
     {
-        Ok(loaded) => {
+        MathOutcome::Ready(loaded) => {
             let available = cx.content_width(ui);
             let mut size = loaded.size;
             if size.x > available && size.x > 0.0 {
@@ -1117,7 +1135,23 @@ fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCt
                 egui::Color32::WHITE,
             );
         }
-        Err(err) => error_block(ui, "公式", &err, tex, cx),
+        MathOutcome::Pending { size, .. } => {
+            // 渲染中：占位高度用 KaTeX 排版的真实高度，结果回来后块高不变
+            ui.ctx().request_repaint();
+            let available = cx.content_width(ui);
+            let mut size = size;
+            if size.x > available && size.x > 0.0 {
+                size *= available / size.x;
+            }
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(available, size.y + 6.0), egui::Sense::hover());
+            let x = rect.left() + ((available - size.x) * 0.5).max(0.0);
+            let placeholder =
+                egui::Rect::from_min_size(egui::pos2(x, rect.top() + 3.0), size);
+            ui.painter()
+                .rect_filled(placeholder, 3.0, cx.color(cx.theme.inline_code_bg));
+        }
+        MathOutcome::Failed(err) => error_block(ui, "公式", &err, tex, cx),
     }
 }
 

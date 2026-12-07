@@ -849,6 +849,11 @@ impl eframe::App for MdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         let ctx = ui.ctx().clone();
+        // 收取后台公式渲染结果；有新结果或有在途任务就再排一帧
+        let finished = self.cache.poll(&ctx);
+        if finished > 0 || self.cache.has_pending() {
+            ctx.request_repaint();
+        }
         let mut actions = Vec::new();
         self.handle_shortcuts(&ctx, &mut actions);
         self.menu_bar(ui, &mut actions);
@@ -913,7 +918,9 @@ impl MdApp {
             return;
         };
         shot.frame += 1;
-        if shot.frame < 8 {
+        // 等布局测量与后台公式渲染都落定，再截图（否则拍到的是占位块）
+        let settling = shot.frame < 8 || self.cache.has_pending();
+        if settling && shot.frame < 240 {
             ctx.request_repaint();
             return;
         }

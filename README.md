@@ -66,6 +66,33 @@ md-app.exe 大文件.md --profile 200 "%TEMP%\frame.csv"   # 输出每帧 total/
 md-app.exe 大文件.md --scroll 12000 --screenshot "%TEMP%\shot.png"   # 滚到 12000px 再自截，验证深处渲染
 ```
 
+## 公式渲染：借鉴 VNote 的做法
+
+读 VNote（`vnotex/vnote`，Qt/C++）的源码后，照做了它处理"重内容"的两条思路：
+
+| VNote 的做法（出处） | 本项目的落地 |
+|---|---|
+| 预览渲染**不在 GUI 线程做**，结果异步回填（`src/widgets/editors/previewhelper.h`：`PreviewItem` + 完成信号） | 公式光栅化丢给工作线程池（`crates/md-app/src/assets.rs` 的 `Pool`），UI 线程只投任务、收结果 |
+| **占位尺寸先定**，结果回来再换真图，避免文档重排（`MathBlockPreviewData::m_baseLogicalSize`、`m_previousInplacePreviewMathBlockSize`） | 占位尺寸取自 KaTeX 排版结果（只排版、不光栅化），**精确到像素**，结果回来布局零跳动 |
+| **LRU 缓存**渲染结果（`LruCache<QString, GraphPreviewData> m_codeBlockCache`） | 纹理缓存按插入顺序淘汰：公式 320 张、图表 48 张、图片 64 张 |
+| **可见优先**调度（`src/widgets/editors/previewdispatchplanner.cpp`：`visibleFirst`） | 早已如此：测量/绘制都只处理视口附近的块 |
+| 请求侧 + 发布侧**双端防抖**（`previewhelper.h` 里的 `m_codeBlockTimer` 与 `m_codeBlockPublishTimer`，注释写明"每次发布都是一次全文重排"） | 输入侧 350 ms 防抖；发布侧不需要（我们的布局是按块增量的，不像 QTextDocument 要整篇重排） |
+
+效果（`KATEX公式编辑器符号汇总.md`，release 版，滚到公式密集处）：
+
+| | 改前（同步渲染） | 改后（异步 + 占位） |
+|---|---|---|
+| 公式密集屏首次出现时的最大帧 | **143 ~ 192 ms** | **15.6 ~ 23.7 ms** |
+| 同处最大整帧耗时 | 165 ~ 215 ms | 38 ~ 46 ms |
+| 稳定后每帧预览耗时 | 0.2 ~ 1.3 ms | 0.4 ~ 1.3 ms |
+
+**没有照搬的部分**：VNote 的编辑器本身是 Qt 的 `QTextEdit`/`QPlainTextEdit`，分块惰性排版
+由 Qt 免费提供；我们的编辑器是 egui 的 `TextEdit`（整篇一个 LayoutJob）。要做到同等效果
+得自己写一套分块虚拟化编辑器（光标跨块移动、选区、输入法组合、撤销栈都要自己实现），
+收益只在大文件首帧和编辑时延上，代价与风险都不小，暂不做。
+图表（mermaid / plantuml）仍是同步渲染：它们的尺寸在渲染前无法得知，异步会改动块高、
+引起滚动位移，权衡后保留同步（并在 LRU 里兜住重复渲染）。
+
 ## 公式里的中文（CJK）
 
 `katex-native` 自带的光栅化只注册了 KaTeX 那 20 个字体文件，而这些字体没有汉字字形，
