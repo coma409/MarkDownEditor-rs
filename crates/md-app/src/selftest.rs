@@ -46,6 +46,12 @@ pub struct Options {
     pub sim_user_preview: Option<usize>,
     /// `--trace-scroll <csv>`
     pub trace_path: Option<PathBuf>,
+    /// `--shot-at <帧号>`：截图前至少等这么多帧（配合别的自检动作）
+    pub shot_at: Option<u32>,
+    /// `--resize-at <帧号>=<宽>x<高>`：到第 N 帧改变窗口尺寸
+    pub resize_at: Option<(u32, [f32; 2])>,
+    /// `--sim-split-at <帧号>=<像素>`：到第 N 帧模拟"用户把分隔条拖到该宽度"
+    pub sim_split_at: Option<(u32, f32)>,
 }
 
 /// 解析命令行参数（未知参数若指向存在的文件，按文档打开）。
@@ -123,6 +129,28 @@ pub fn parse(argv: Vec<String>) -> Options {
             }
             "--trace-scroll" => {
                 options.trace_path = argv.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--shot-at" => {
+                options.shot_at = argv.get(index + 1).and_then(|value| value.parse().ok());
+                index += 2;
+            }
+            "--resize-at" => {
+                options.resize_at = argv.get(index + 1).and_then(|value| {
+                    let (frame, size) = value.split_once('=')?;
+                    let (width, height) = size.split_once(['x', 'X'])?;
+                    Some((
+                        frame.trim().parse().ok()?,
+                        [width.trim().parse().ok()?, height.trim().parse().ok()?],
+                    ))
+                });
+                index += 2;
+            }
+            "--sim-split-at" => {
+                options.sim_split_at = argv.get(index + 1).and_then(|value| {
+                    let (frame, width) = value.split_once('=')?;
+                    Some((frame.trim().parse().ok()?, width.trim().parse().ok()?))
+                });
                 index += 2;
             }
             other => {

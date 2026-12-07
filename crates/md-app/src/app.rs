@@ -153,6 +153,8 @@ struct ShotRequest {
     path: std::path::PathBuf,
     frame: u32,
     sent: bool,
+    /// 至少要等这么多帧才允许截（默认 8；配合 `--resize-at` 等自检动作时可加大）
+    min_frame: u32,
 }
 
 pub struct MdApp {
@@ -167,6 +169,8 @@ pub struct MdApp {
     show_find: bool,
     show_replace: bool,
     sync: ScrollSync,
+    /// 左右分栏宽度策略（默认 1:1，窗口缩放时按比例跟随）
+    split: crate::split::SplitRatio,
     status: String,
     font_note: String,
     /// 自检截图：`--screenshot <路径>` 时，稳定 8 帧后截屏存盘并退出
@@ -196,6 +200,12 @@ pub struct MdApp {
     input_active: bool,
     /// 自检用：模拟用户滚动的下一帧，把"这算用户输入"传给 panes
     sim_input: bool,
+    /// 上一帧分栏可用总宽度（自检输出用）
+    last_total_width: f32,
+    /// 自检：到第 N 帧把窗口尺寸改成指定大小（验证"缩放窗口时分栏按比例跟随"）
+    resize_at: Option<(u32, [f32; 2])>,
+    /// 自检：到第 N 帧把面板宽度改成指定值（模拟用户拖过分隔条）
+    sim_split_at: Option<(u32, f32)>,
     /// 自检：模拟"用户把预览滚到第 N 行"
     sim_user_preview: Option<usize>,
     /// 自检：(是否编辑区, 目标行号)——下一帧直接落位，但不当成程序化滚动
@@ -234,6 +244,7 @@ impl MdApp {
             path,
             frame: 0,
             sent: false,
+            min_frame: options.shot_at.unwrap_or(8),
         });
         let profile = options.profile.as_ref().map(|(frames, log)| Profile {
             frames: *frames,
@@ -257,6 +268,10 @@ impl MdApp {
             show_find: false,
             show_replace: false,
             sync: ScrollSync::fresh(),
+            split: crate::split::SplitRatio::default(),
+            last_total_width: 0.0,
+            resize_at: options.resize_at,
+            sim_split_at: options.sim_split_at,
             status: font_note.clone(),
             font_note,
             shot,
@@ -601,13 +616,35 @@ impl MdApp {
         let mut editor_top_line = 0usize;
         let mut tab_editor_offset = 0.0f32;
         let mut edited = false;
-        let split_width = (ui.available_width() * 0.5 - 12.0).max(240.0);
+        // 左右分栏：默认 1:1，窗口缩放时按同一比例跟随（用户拖过分隔条后按他的比例）。
+        // egui 的 Panel 只持久化像素宽度、不会随窗口缩放按比例走，所以每帧算一次目标宽度写回去。
+        let total_width = ui.available_width();
+        let panel_id = ui.scope_id().with("editor-panel");
+        let resize_id = panel_id.with("__resize");
+        let divider = ui.read_response(resize_id);
+        if divider.as_ref().is_some_and(|r| r.double_clicked()) {
+            self.split.reset();
+        }
+        let persisted = egui::containers::panel::PanelState::load(ui.ctx(), panel_id)
+            .map(|state| state.size().x);
+        self.split.observe(persisted, total_width);
+        self.last_total_width = total_width;
+        let split_width = self.split.width_for(total_width);
+        self.split.mark_applied(split_width);
+        if let Some(mut state) = egui::containers::panel::PanelState::load(ui.ctx(), panel_id) {
+            state.outer_rect = egui::Rect::from_min_size(
+                state.outer_rect.min,
+                egui::vec2(split_width, state.outer_rect.height()),
+            );
+            ui.ctx()
+                .data_mut(|data| data.insert_persisted(panel_id, state));
+        }
         let editor_start = std::time::Instant::now();
         {
             let tab = &mut self.tabs[index];
             egui::Panel::left("editor-panel")
                 .resizable(true)
-                .min_size(240.0)
+                .min_size(crate::split::MIN_PANE)
                 .default_size(split_width)
                 .show(ui, |ui| {
                     ui.painter().rect_filled(
@@ -846,6 +883,18 @@ impl MdApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.split.user_adjusted() {
+                        let left = (self.split.ratio() * 100.0).round();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "分栏 {:.0}:{:.0}（双击分隔条恢复 1:1）",
+                                left,
+                                100.0 - left
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
                     if let Some(tab) = self.active_tab() {
                         let path = tab
                             .doc
@@ -1175,6 +1224,34 @@ impl eframe::App for MdApp {
                 || i.pointer.any_down()
                 || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))
         });
+        // 自检：模拟"用户拖过分隔条"——直接把持久化的面板宽度改掉，
+        // 下一帧 observe() 会发现它和本程序写入的值不一致，从而采纳新比例
+        if let Some((at, width)) = self.sim_split_at {
+            if self.frame_no >= at {
+                self.sim_split_at = None;
+                let panel_id = ui.scope_id().with("editor-panel");
+                if let Some(mut state) = egui::containers::panel::PanelState::load(&ctx, panel_id) {
+                    state.outer_rect = egui::Rect::from_min_size(
+                        state.outer_rect.min,
+                        egui::vec2(width, state.outer_rect.height()),
+                    );
+                    ctx.data_mut(|data| data.insert_persisted(panel_id, state));
+                }
+                self.status = format!("自检：模拟拖动分隔条到 {width:.0}px");
+            } else {
+                self.sim_split_at = Some((at, width));
+            }
+        }
+        // 自检：到点改变窗口尺寸（等价于用户拖动窗口边框）
+        if let Some((at, size)) = self.resize_at {
+            if self.frame_no >= at {
+                self.resize_at = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size[0], size[1])));
+                self.status = format!("自检：窗口改为 {:.0}x{:.0}", size[0], size[1]);
+            } else {
+                self.resize_at = Some((at, size));
+            }
+        }
         // 自检：到点关闭查找面板
         if let Some(at) = self.close_find_at.take() {
             if self.frame_no >= at {
@@ -1331,7 +1408,7 @@ impl MdApp {
         };
         shot.frame += 1;
         // 等布局测量与后台公式渲染都落定，再截图（否则拍到的是占位块）
-        let settling = shot.frame < 8 || self.cache.has_pending();
+        let settling = shot.frame < shot.min_frame.max(8) || self.cache.has_pending();
         if settling && shot.frame < 240 {
             ctx.request_repaint();
             return;
@@ -1351,6 +1428,12 @@ impl MdApp {
             note.push_str(&format!("preview_scroll={:.1}\n", tab.scroll_preview));
             note.push_str(&format!("title={}\n", tab.doc.display_title()));
         }
+        note.push_str(&format!(
+            "split_ratio={:.4}\nsplit_width={:.1}\n",
+            self.split.ratio(),
+            self.split.width_for(self.last_total_width)
+        ));
+        note.push_str(&format!("split_total={:.1}\n", self.last_total_width));
         note.push_str(&format!(
             "find_query={}\nfind_index={}\nfind_total={}\n",
             self.find.query,

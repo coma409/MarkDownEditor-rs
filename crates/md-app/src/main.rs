@@ -12,6 +12,7 @@ mod editor;
 mod fonts;
 mod preview;
 mod selftest;
+mod split;
 
 fn main() -> eframe::Result<()> {
     // release 版没有控制台（windows_subsystem = "windows"），panic 会无声无息；
@@ -35,9 +36,11 @@ fn main() -> eframe::Result<()> {
         default_hook(info);
     }));
 
+    // 自检用：`--window-size 1200x800` 指定初始窗口尺寸（验证分栏比例随窗口缩放）
+    let window_size = window_size_from_args().unwrap_or([1440.0, 900.0]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size(window_size)
             .with_min_inner_size([900.0, 560.0])
             .with_title("Rust Markdown 编辑器")
             .with_icon(window_icon()),
@@ -73,4 +76,15 @@ fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
             height: 32,
         });
     std::sync::Arc::new(icon)
+}
+
+/// 解析 `--window-size 宽x高`（自检用；不写就用默认 1440x900）。
+fn window_size_from_args() -> Option<[f32; 2]> {
+    let args: Vec<String> = std::env::args().collect();
+    let index = args.iter().position(|arg| arg == "--window-size")?;
+    let value = args.get(index + 1)?;
+    let (width, height) = value.split_once(['x', 'X'])?;
+    let width: f32 = width.trim().parse().ok()?;
+    let height: f32 = height.trim().parse().ok()?;
+    (width >= 320.0 && height >= 320.0).then_some([width, height])
 }
