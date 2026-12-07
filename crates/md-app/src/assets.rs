@@ -17,6 +17,8 @@ pub struct Loaded {
     pub texture: egui::TextureHandle,
     /// 逻辑尺寸（点），已按 `pixels_per_point` 折算
     pub size: egui::Vec2,
+    /// 基线距图片顶部的距离（点）——公式才有，用于和正文基线对齐
+    pub baseline: Option<f32>,
 }
 
 enum Entry {
@@ -59,6 +61,7 @@ fn loaded(ctx: &egui::Context, bitmap: &Bitmap) -> Loaded {
     Loaded {
         texture: upload(ctx, "md-bitmap", bitmap),
         size: egui::vec2(bitmap.width as f32 / ppp, bitmap.height as f32 / ppp),
+        baseline: bitmap.baseline.map(|baseline| baseline / ppp),
     }
 }
 

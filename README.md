@@ -23,7 +23,13 @@ choco install rust mingw -y
 cargo build --release            # 产出 target\release\md-app.exe
 cargo run -p md-app -- assets/samples/demo.md
 cargo run -p md-app              # 不带参数：打开空白标签
-cargo test --workspace           # 36 个单测
+cargo test --workspace           # 40 个单测
+```
+
+自检截图（自动化验收用，不依赖窗口是否在最前，截完自动退出）：
+
+```powershell
+md-app.exe 某文件.md --screenshot out.png
 ```
 
 无头转换（批量导出 / 自动化验收）：
@@ -104,6 +110,18 @@ assets/samples/demo.md     # 覆盖全部渲染能力的样例
 3. **冷门语法覆盖**：`plantuml-core` / `mermaid-svg` 是纯 Rust 重实现，极冷门语句可能不支持；不支持时预览显示**红色错误块**（含原始源码），不会崩溃。旧版对 PlantUML 是"官方 Java 实现"，覆盖最全。
 4. **原始 HTML 块**：预览中按代码块展示（不自绘任意 HTML），导出时原样保留。
 5. **滚动同步**是比例联动（与旧版同一算法），不是按源码行对齐。
+
+## 渲染细节约定（原生排版与浏览器的差别）
+
+- **表格**：手绘等宽网格 —— 列宽严格均分、同一行等高、单元格内容垂直居中。
+- **行内公式**：按**基线**与文字对齐（公式的基线取自 KaTeX 排版结果），段落整体参与折行；
+  行内出现公式时该段落改为自绘排版，因此不可整段拖选（纯文字段落仍可选中复制）。
+- **空内容公式**：`$\left. \right.$` 这类"看不见的分隔符"排出来是空白，属正常结果，不报错。
+- **HTML 实体**：公式里的 `$&vert;$`、`&times;` 等会先解码成 `|`、`\times` 再交给 KaTeX
+  （浏览器以前是靠 DOM 帮忙解码的）。
+- **行内 HTML**：`<br>` 变成真正的换行；`<kbd>`、`<sup>`、`<span style=…>` 等标签被丢弃、只留文字
+  （旧版交给浏览器解释，原生渲染不追求等价复刻，仅保证"不把标签当代码显示"）。
+- **原始 HTML 块**：剥掉标签后按普通段落显示，纯标签块直接跳过；导出 HTML 时原样保留。
 
 ## 旧实现归档
 

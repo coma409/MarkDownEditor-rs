@@ -2,8 +2,12 @@
 //!
 //! 这是"零 WebView"的关键一环：没有 HTML、没有 CSS、没有浏览器排版，
 //! 标题/段落/列表/引用/表格/代码/图片/公式/图表全部由 egui 的绘制指令完成。
+//!
+//! 行内排版本文件自己实现（文本片段 + 公式/图片原子按**基线**对齐并折行），
+//! 目的是让"公式与文字同一行"时也像印刷品那样基线一致；表格则是手绘等宽网格。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui;
 use md_core::highlight;
@@ -29,6 +33,10 @@ impl PreviewCtx<'_> {
     fn body_size(&self) -> f32 {
         self.theme.body_px
     }
+
+    fn content_width(&self, ui: &egui::Ui) -> f32 {
+        ui.available_width().min(self.width).max(120.0)
+    }
 }
 
 /// 渲染整份文档。
@@ -44,26 +52,14 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, indent: u
     match block {
         Block::Heading { level, inlines } => {
             let size = cx.theme.heading_px(*level);
-            if *level >= 3 {
-                ui.add_space(8.0);
-            } else {
-                ui.add_space(14.0);
-            }
-            let width = cx.width.max(80.0);
-            let job = build_job(
-                inlines,
-                cx,
-                size,
-                egui::Color32::from_rgb(
-                    cx.theme.heading.0,
-                    cx.theme.heading.1,
-                    cx.theme.heading.2,
-                ),
-                true,
-                width,
-                &mut Vec::new(),
+            ui.add_space(if *level >= 3 { 8.0 } else { 14.0 });
+            let width = cx.content_width(ui);
+            let color = egui::Color32::from_rgb(
+                cx.theme.heading.0,
+                cx.theme.heading.1,
+                cx.theme.heading.2,
             );
-            ui.add(egui::Label::new(job).selectable(true));
+            paragraph_with(ui, inlines, cx, color, true, Some(width));
             if *level <= 2 {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().hline(
@@ -71,10 +67,14 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, indent: u
                     rect.top(),
                     egui::Stroke::new(1.0, cx.color(cx.theme.rule)),
                 );
+                let _ = size;
                 ui.add_space(2.0);
             }
         }
-        Block::Paragraph { inlines } => paragraph_ui(ui, inlines, cx, None),
+        Block::Paragraph { inlines } => {
+            let color = cx.color(cx.theme.text);
+            paragraph_with(ui, inlines, cx, color, false, None);
+        }
         Block::Code { lang, code } => {
             let lang_id = code_lang(lang);
             if let Some(kind) = lang_id.as_deref().and_then(DiagramKind::from_lang) {
@@ -123,12 +123,14 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, indent: u
             ui.separator();
             ui.add_space(6.0);
         }
-        // 原始 HTML 块：不解释为标记，按代码块展示（旧版是交给浏览器渲染的）
+        // 原始 HTML 块：不自绘任意 HTML，但把标签剥掉留正文（纯标签块直接跳过）
         Block::RawHtml { html } => {
-            let mut text = String::new();
-            text.push_str("HTML\n");
-            text.push_str(html.trim_end());
-            code_block_ui(ui, html, Some("html"), cx);
+            let text = strip_html(html);
+            if !text.trim().is_empty() {
+                let color = cx.color(cx.theme.muted);
+                let inlines = vec![Inline::Text(text)];
+                paragraph_with(ui, &inlines, cx, color, false, None);
+            }
         }
     }
 }
@@ -179,6 +181,10 @@ fn list_item_ui(
     });
 }
 
+// ---------------------------------------------------------------------------
+// 表格：手绘等宽网格（列宽均分、同列对齐、同行等高）
+// ---------------------------------------------------------------------------
+
 fn table_ui(
     ui: &mut egui::Ui,
     aligns: &[Align],
@@ -186,83 +192,652 @@ fn table_ui(
     rows: &[Vec<md_core::Cell>],
     cx: &mut PreviewCtx<'_>,
 ) {
+    let columns = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
     let border = cx.color(cx.theme.table_border);
-    let header_bg = cx.color(cx.theme.table_header_bg);
     let stroke = egui::Stroke::new(1.0, border);
-    let cell_width = {
-        let columns = header.len().max(rows.first().map_or(0, Vec::len)).max(1);
-        ((cx.width - 4.0) / columns as f32 - 18.0).max(60.0)
-    };
+    let padding = egui::vec2(8.0, 5.0);
+    let total_width = cx.content_width(ui);
+    // 列宽严格均分：同列的所有格子宽度一致，视觉上才是"一个表格"
+    let column_width = ((total_width - (columns as f32 + 1.0)) / columns as f32).max(48.0);
+    let inner_width = (column_width - padding.x * 2.0).max(24.0);
+    let body_size = cx.body_size();
+    let text_color = cx.color(cx.theme.text);
+    let header_color = cx.color(cx.theme.heading);
+    let header_bg = cx.color(cx.theme.table_header_bg);
+    let mut row_index = 0usize;
+
     ui.add_space(4.0);
-    egui::Grid::new(egui::Id::unique(("table", header.len(), rows.len())))
-        .spacing(egui::vec2(0.0, 0.0))
-        .show(ui, |ui| {
-            if !header.is_empty() {
-                for (column, cell) in header.iter().enumerate() {
-                    table_cell_ui(
-                        ui,
-                        cell,
-                        aligns.get(column),
-                        header_bg,
-                        stroke,
-                        cell_width,
-                        cx,
-                        true,
-                    );
-                }
-                ui.end_row();
-            }
-            for row in rows {
-                for (column, cell) in row.iter().enumerate() {
-                    table_cell_ui(
-                        ui,
-                        cell,
-                        aligns.get(column),
-                        egui::Color32::TRANSPARENT,
-                        stroke,
-                        cell_width,
-                        cx,
-                        false,
-                    );
-                }
-                ui.end_row();
-            }
-        });
+    // 表头
+    if !header.is_empty() {
+        let cells: Vec<&md_core::Cell> = (0..columns).map(|c| header.get(c).unwrap_or(&EMPTY_CELL)).collect();
+        draw_table_row(
+            ui,
+            &cells,
+            aligns,
+            inner_width,
+            padding,
+            column_width,
+            stroke,
+            header_bg,
+            header_color,
+            body_size,
+            true,
+            cx,
+            &mut row_index,
+        );
+    }
+    // 数据行
+    for row in rows {
+        let cells: Vec<&md_core::Cell> = (0..columns).map(|c| row.get(c).unwrap_or(&EMPTY_CELL)).collect();
+        draw_table_row(
+            ui,
+            &cells,
+            aligns,
+            inner_width,
+            padding,
+            column_width,
+            stroke,
+            egui::Color32::TRANSPARENT,
+            text_color,
+            body_size,
+            false,
+            cx,
+            &mut row_index,
+        );
+    }
     ui.add_space(4.0);
 }
 
+static EMPTY_CELL: Vec<Inline> = Vec::new();
+
 #[allow(clippy::too_many_arguments)]
-fn table_cell_ui(
+fn draw_table_row(
     ui: &mut egui::Ui,
-    cell: &[Inline],
-    align: Option<&Align>,
-    fill: egui::Color32,
+    cells: &[&md_core::Cell],
+    aligns: &[Align],
+    inner_width: f32,
+    padding: egui::Vec2,
+    column_width: f32,
     stroke: egui::Stroke,
-    width: f32,
-    cx: &mut PreviewCtx<'_>,
+    fill: egui::Color32,
+    text_color: egui::Color32,
+    body_size: f32,
     is_header: bool,
+    cx: &mut PreviewCtx<'_>,
+    row_index: &mut usize,
 ) {
-    let layout = match align.copied().unwrap_or(Align::None) {
-        Align::Center => egui::Layout::top_down(egui::Align::Center),
-        Align::Right => egui::Layout::top_down(egui::Align::Max),
-        _ => egui::Layout::top_down(egui::Align::Min),
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.set_width(width);
-            ui.with_layout(layout, |ui| {
-                let color = if is_header {
-                    cx.color(cx.theme.heading)
-                } else {
-                    cx.color(cx.theme.text)
-                };
-                paragraph_with(ui, cell, cx, color, is_header, None);
-            });
-        });
+    // 先排版再分配高度：同一行的格子统一取最高的那一格
+    let mut laid_out: Vec<(Vec<Atom>, FlowLayout)> = Vec::with_capacity(cells.len());
+    let mut row_height = body_size * 1.5;
+    for cell in cells {
+        let mut atoms = Vec::new();
+        flatten_inlines(ui, cell, cx, body_size, text_color, is_header, &mut atoms);
+        let flow = layout_flow(&atoms, inner_width);
+        row_height = row_height.max(flow.height + padding.y * 2.0);
+        laid_out.push((atoms, flow));
+    }
+    let total_width = column_width * cells.len() as f32 + (cells.len() as f32 + 1.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(total_width.max(column_width), row_height),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter().with_clip_rect(rect);
+    if fill != egui::Color32::TRANSPARENT {
+        painter.rect_filled(rect, 0.0, fill);
+    }
+    for (column, (atoms, flow)) in laid_out.iter().enumerate() {
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + column as f32 * column_width, rect.top()),
+            egui::vec2(column_width, row_height),
+        );
+        painter.rect_stroke(
+            cell_rect,
+            0.0,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let align = aligns.get(column).copied().unwrap_or(Align::None);
+        let offset_x = match align {
+            Align::Center => ((cell_rect.width() - flow.width) * 0.5).max(0.0),
+            Align::Right => (cell_rect.width() - flow.width - padding.x).max(0.0),
+            _ => 0.0,
+        };
+        // 垂直居中：同一行里有的格子是文字、有的是高公式，居中才不会显得"文字往上跑"
+        let offset_y = ((cell_rect.height() - flow.height) * 0.5).max(padding.y * 0.5);
+        let origin = egui::pos2(
+            cell_rect.left() + padding.x + offset_x,
+            cell_rect.top() + offset_y,
+        );
+        paint_flow(&painter, atoms, flow, origin);
+    }
+    let _ = row_index;
 }
+
+// ---------------------------------------------------------------------------
+// 行内排版：文本片段 + 位图原子，按基线对齐、按宽度折行
+// ---------------------------------------------------------------------------
+
+struct TextAtom {
+    galley: Arc<egui::Galley>,
+}
+
+enum AtomKind {
+    Text(TextAtom),
+    Bitmap {
+        texture: egui::TextureHandle,
+        size: egui::Vec2,
+        /// 基线到图片顶部的距离（点）
+        ascent: f32,
+    },
+    Break,
+}
+
+struct Atom {
+    kind: AtomKind,
+    /// 所属链接（若有）
+    link: Option<String>,
+}
+
+impl Atom {
+    fn size(&self) -> egui::Vec2 {
+        match &self.kind {
+            AtomKind::Text(text) => text.galley.size(),
+            AtomKind::Bitmap { size, .. } => *size,
+            AtomKind::Break => egui::Vec2::ZERO,
+        }
+    }
+
+    fn ascent(&self) -> f32 {
+        match &self.kind {
+            AtomKind::Text(text) => text.galley.size().y * 0.8,
+            AtomKind::Bitmap { ascent, .. } => *ascent,
+            AtomKind::Break => 0.0,
+        }
+    }
+
+    fn is_whitespace(&self) -> bool {
+        match &self.kind {
+            AtomKind::Text(text) => text
+                .galley
+                .text()
+                .chars()
+                .all(|c| c == ' ' || c == '\t' || c == '\u{3000}'),
+            _ => false,
+        }
+    }
+}
+
+struct FlowItem {
+    atom_index: usize,
+    /// 原子左上角在流内的坐标
+    pos: egui::Pos2,
+}
+
+struct FlowLayout {
+    items: Vec<FlowItem>,
+    height: f32,
+    width: f32,
+}
+
+struct FlowBuilder {
+    items: Vec<FlowItem>,
+    y: f32,
+    ascent: f32,
+    descent: f32,
+    pending: Vec<(usize, f32)>,
+    width: f32,
+}
+
+impl FlowBuilder {
+    fn flush(&mut self, atoms: &[Atom]) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for (index, x) in self.pending.drain(..) {
+            let ascent = atoms[index].ascent();
+            self.items.push(FlowItem {
+                atom_index: index,
+                pos: egui::pos2(x, self.y + (self.ascent - ascent).max(0.0)),
+            });
+        }
+        self.y += self.ascent + self.descent;
+        self.ascent = 0.0;
+        self.descent = 0.0;
+    }
+}
+
+fn layout_flow(atoms: &[Atom], max_width: f32) -> FlowLayout {
+    let mut builder = FlowBuilder {
+        items: Vec::new(),
+        y: 0.0,
+        ascent: 0.0,
+        descent: 0.0,
+        pending: Vec::new(),
+        width: 0.0,
+    };
+    let mut x = 0.0f32;
+    for (index, atom) in atoms.iter().enumerate() {
+        if matches!(atom.kind, AtomKind::Break) {
+            builder.flush(atoms);
+            x = 0.0;
+            continue;
+        }
+        // 行首的空白直接吞掉（避免折行后行首出现空格）
+        if builder.pending.is_empty() && atom.is_whitespace() {
+            continue;
+        }
+        let size = atom.size();
+        if x + size.x > max_width && !builder.pending.is_empty() {
+            builder.flush(atoms);
+            x = 0.0;
+            if atom.is_whitespace() {
+                continue;
+            }
+        }
+        builder.pending.push((index, x));
+        x += size.x;
+        builder.width = builder.width.max(x);
+        builder.ascent = builder.ascent.max(atom.ascent());
+        builder.descent = builder.descent.max((size.y - atom.ascent()).max(0.0));
+    }
+    builder.flush(atoms);
+    FlowLayout {
+        items: builder.items,
+        height: builder.y,
+        width: builder.width,
+    }
+}
+
+fn paint_flow(
+    painter: &egui::Painter,
+    atoms: &[Atom],
+    flow: &FlowLayout,
+    origin: egui::Pos2,
+) -> Vec<(egui::Rect, String)> {
+    let mut links = Vec::new();
+    for item in &flow.items {
+        let atom = &atoms[item.atom_index];
+        let pos = origin + item.pos.to_vec2();
+        match &atom.kind {
+            AtomKind::Text(text) => {
+                painter.galley(pos, text.galley.clone(), egui::Color32::BLACK);
+            }
+            AtomKind::Bitmap {
+                texture, size, ..
+            } => {
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_min_size(pos, *size),
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            AtomKind::Break => {}
+        }
+        if let Some(url) = &atom.link {
+            links.push((egui::Rect::from_min_size(pos, atom.size()), url.clone()));
+        }
+    }
+    links
+}
+
+/// 把行内序列展开成原子序列（公式/图片会在这里被光栅化成纹理）。
+fn flatten_inlines(
+    ui: &egui::Ui,
+    inlines: &[Inline],
+    cx: &mut PreviewCtx<'_>,
+    size: f32,
+    color: egui::Color32,
+    strong: bool,
+    out: &mut Vec<Atom>,
+) {
+    let mut links = Vec::new();
+    flatten_inlines_inner(ui, inlines, cx, size, color, strong, None, out, &mut links);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_inlines_inner(
+    ui: &egui::Ui,
+    inlines: &[Inline],
+    cx: &mut PreviewCtx<'_>,
+    size: f32,
+    color: egui::Color32,
+    strong: bool,
+    link: Option<&str>,
+    out: &mut Vec<Atom>,
+    links: &mut Vec<usize>,
+) {
+    let bold_family = egui::FontFamily::Name("bold".into());
+    let base_font = if strong {
+        egui::FontId::new(size, bold_family.clone())
+    } else {
+        egui::FontId::new(size, egui::FontFamily::Proportional)
+    };
+    let base = egui::TextFormat {
+        font_id: base_font.clone(),
+        color,
+        ..Default::default()
+    };
+
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => {
+                for chunk in chunk_text(text) {
+                    push_text_atom(ui, &mut chunk.as_str(), &base, link, out, links);
+                }
+            }
+            Inline::SoftBreak => {
+                push_text_atom(ui, &mut " ", &base, link, out, links);
+            }
+            Inline::HardBreak => out.push(Atom {
+                kind: AtomKind::Break,
+                link: link.map(str::to_string),
+            }),
+            Inline::Code(code) => {
+                let format = egui::TextFormat {
+                    font_id: egui::FontId::monospace(size * 0.92),
+                    color: cx.color(cx.theme.code_text),
+                    background: cx.color(cx.theme.inline_code_bg),
+                    expand_bg: 1.5,
+                    ..Default::default()
+                };
+                for chunk in chunk_text(code) {
+                    push_text_atom(ui, &mut chunk.as_str(), &format, link, out, links);
+                }
+            }
+            Inline::Emph(children) => {
+                let format = egui::TextFormat {
+                    italics: true,
+                    ..base.clone()
+                };
+                flatten_inlines_with_format(
+                    ui, children, cx, size, color, strong, link, &format, out, links,
+                );
+            }
+            Inline::Strong(children) => {
+                flatten_inlines_inner(
+                    ui,
+                    children,
+                    cx,
+                    size,
+                    color,
+                    true,
+                    link,
+                    out,
+                    links,
+                );
+            }
+            Inline::Strike(children) => {
+                let format = egui::TextFormat {
+                    strikethrough: egui::Stroke::new(1.0, color),
+                    ..base.clone()
+                };
+                flatten_inlines_with_format(
+                    ui, children, cx, size, color, strong, link, &format, out, links,
+                );
+            }
+            Inline::Link { url, children } => {
+                let format = egui::TextFormat {
+                    color: cx.color(cx.theme.link),
+                    underline: egui::Stroke::new(1.0, cx.color(cx.theme.link)),
+                    ..base.clone()
+                };
+                flatten_inlines_with_format(
+                    ui,
+                    children,
+                    cx,
+                    size,
+                    color,
+                    strong,
+                    Some(url.as_str()),
+                    &format,
+                    out,
+                    links,
+                );
+            }
+            Inline::Image { alt, .. } => {
+                let format = egui::TextFormat {
+                    color: cx.color(cx.theme.muted),
+                    ..base.clone()
+                };
+                for chunk in chunk_text(&format!("🖼 {alt}")) {
+                    push_text_atom(ui, &mut chunk.as_str(), &format, link, out, links);
+                }
+            }
+            Inline::Math { tex, display } => {
+                let ppp = ui.ctx().pixels_per_point();
+                match cx.cache.math(
+                    ui.ctx(),
+                    tex,
+                    *display,
+                    cx.theme.math_px * ppp,
+                    cx.theme.text.tuple(),
+                ) {
+                    Ok(loaded) => {
+                        let ascent = loaded.baseline.unwrap_or(loaded.size.y * 0.5);
+                        out.push(Atom {
+                            kind: AtomKind::Bitmap {
+                                texture: loaded.texture.clone(),
+                                size: loaded.size,
+                                ascent,
+                            },
+                            link: link.map(str::to_string),
+                        });
+                    }
+                    // `\left. \right.` 这类"看不见的分隔符"排出来就是空的，
+                    // 这是正常结果，不该标成错误（旧版浏览器里同样是空白）
+                    Err(err) if err.contains("公式为空") => {}
+                    Err(err) => {
+                        let format = egui::TextFormat {
+                            color: cx.color(cx.theme.error),
+                            ..base.clone()
+                        };
+                        for chunk in chunk_text(&format!("〔{err}〕")) {
+                            push_text_atom(ui, &mut chunk.as_str(), &format, link, out, links);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_inlines_with_format(
+    ui: &egui::Ui,
+    inlines: &[Inline],
+    cx: &mut PreviewCtx<'_>,
+    size: f32,
+    color: egui::Color32,
+    strong: bool,
+    link: Option<&str>,
+    format: &egui::TextFormat,
+    out: &mut Vec<Atom>,
+    links: &mut Vec<usize>,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => {
+                for chunk in chunk_text(text) {
+                    push_text_atom(ui, &mut chunk.as_str(), format, link, out, links);
+                }
+            }
+            Inline::SoftBreak => push_text_atom(ui, &mut " ", format, link, out, links),
+            Inline::HardBreak => out.push(Atom {
+                kind: AtomKind::Break,
+                link: link.map(str::to_string),
+            }),
+            Inline::Code(code) => {
+                let code_format = egui::TextFormat {
+                    font_id: egui::FontId::monospace(size * 0.92),
+                    color: cx.color(cx.theme.code_text),
+                    background: cx.color(cx.theme.inline_code_bg),
+                    expand_bg: 1.5,
+                    ..format.clone()
+                };
+                for chunk in chunk_text(code) {
+                    push_text_atom(ui, &mut chunk.as_str(), &code_format, link, out, links);
+                }
+            }
+            other => {
+                // 其余行内类型（强调/链接/公式…）回到通用路径处理
+                flatten_inlines_inner(
+                    ui,
+                    std::slice::from_ref(other),
+                    cx,
+                    size,
+                    color,
+                    strong,
+                    link,
+                    out,
+                    links,
+                );
+            }
+        }
+    }
+}
+
+fn push_text_atom(
+    ui: &egui::Ui,
+    text: &mut &str,
+    format: &egui::TextFormat,
+    link: Option<&str>,
+    out: &mut Vec<Atom>,
+    links: &mut Vec<usize>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping::no_max_width();
+    job.append(text, 0.0, format.clone());
+    let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    if link.is_some() {
+        links.push(out.len());
+    }
+    out.push(Atom {
+        kind: AtomKind::Text(TextAtom { galley }),
+        link: link.map(str::to_string),
+    });
+}
+
+/// 把文本切成可折行的最小单位：ASCII 词一组、CJK/符号逐字。
+fn chunk_text(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_is_space = false;
+    let mut current_is_ascii_word = false;
+    for ch in text.chars() {
+        let is_space = ch == ' ' || ch == '\t';
+        let is_ascii_word = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.';
+        // 中日韩等非 ASCII 字符：逐字成块（任意位置都能折行）
+        if !ch.is_ascii() && !is_space {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            chunks.push(ch.to_string());
+            current_is_space = false;
+            current_is_ascii_word = false;
+            continue;
+        }
+        if current.is_empty() {
+            current.push(ch);
+            current_is_space = is_space;
+            current_is_ascii_word = is_ascii_word;
+            continue;
+        }
+        let same = (is_space && current_is_space)
+            || (is_ascii_word && current_is_ascii_word)
+            || (!is_space && !is_ascii_word && !current_is_space && !current_is_ascii_word);
+        if same {
+            current.push(ch);
+        } else {
+            chunks.push(std::mem::take(&mut current));
+            current.push(ch);
+            current_is_space = is_space;
+            current_is_ascii_word = is_ascii_word;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// 段落：纯文本走 Label（可选中复制），含公式/图片时走自绘排版（基线对齐）。
+fn paragraph_with(
+    ui: &mut egui::Ui,
+    inlines: &[Inline],
+    cx: &mut PreviewCtx<'_>,
+    color: egui::Color32,
+    strong: bool,
+    max_width: Option<f32>,
+) {
+    let size = cx.body_size();
+    let width = max_width.unwrap_or_else(|| cx.content_width(ui));
+    let mut atoms = Vec::new();
+    flatten_inlines(ui, inlines, cx, size, color, strong, &mut atoms);
+    let has_bitmap = atoms
+        .iter()
+        .any(|atom| matches!(atom.kind, AtomKind::Bitmap { .. }));
+    let has_break = atoms
+        .iter()
+        .any(|atom| matches!(atom.kind, AtomKind::Break));
+    // 段里有公式就必须走自绘排版：哪怕公式排出来是空的（`\left. \right.`），
+    // 也不能退回 Label 路径把 `$…$` 原样显示出来
+    let has_math = inlines_have_math(inlines);
+
+    if !has_bitmap && !has_break && !has_math {
+        // 纯文本：用 Label 渲染，保留选中/复制
+        let mut links = Vec::new();
+        let job = build_job(inlines, cx, size, color, strong, width, &mut links);
+        let response = ui.add(egui::Label::new(job.clone()).selectable(true));
+        handle_links(ui, &response, job, links);
+        return;
+    }
+
+    let flow = layout_flow(&atoms, width);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, flow.height), egui::Sense::click());
+    let painter = ui.painter().with_clip_rect(rect);
+    let links = paint_flow(&painter, &atoms, &flow, rect.min);
+    handle_link_rects(ui, &response, &links);
+}
+
+
+/// 递归判断行内序列里有没有公式。
+fn inlines_have_math(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Math { .. } => true,
+        Inline::Emph(children)
+        | Inline::Strong(children)
+        | Inline::Strike(children)
+        | Inline::Link { children, .. } => inlines_have_math(children),
+        _ => false,
+    })
+}
+
+fn handle_link_rects(ui: &egui::Ui, response: &egui::Response, links: &[(egui::Rect, String)]) {
+    if links.is_empty() || !response.clicked() {
+        return;
+    }
+    let Some(pos) = response.interact_pointer_pos() else {
+        return;
+    };
+    for (rect, url) in links {
+        if rect.contains(pos) {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 公式块 / 图表 / 代码块 / 图片
+// ---------------------------------------------------------------------------
 
 fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCtx<'_>) {
     let ppp = ui.ctx().pixels_per_point();
@@ -271,20 +846,15 @@ fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCt
         .math(ui.ctx(), tex, display, cx.theme.math_px * ppp, cx.theme.text.tuple())
     {
         Ok(loaded) => {
-            let available = cx.width;
+            let available = cx.content_width(ui);
             let mut size = loaded.size;
             if size.x > available && size.x > 0.0 {
                 size *= available / size.x;
             }
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(available, size.y + 6.0),
-                egui::Sense::hover(),
-            );
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(available, size.y + 6.0), egui::Sense::hover());
             let x = rect.left() + ((available - size.x) * 0.5).max(0.0);
-            let image_rect = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top() + 3.0),
-                size,
-            );
+            let image_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 3.0), size);
             ui.painter().image(
                 loaded.texture.id(),
                 image_rect,
@@ -292,7 +862,7 @@ fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCt
                 egui::Color32::WHITE,
             );
         }
-        Err(err) => error_block(ui, &err, tex, cx),
+        Err(err) => error_block(ui, "公式", &err, tex, cx),
     }
 }
 
@@ -300,7 +870,7 @@ fn diagram_ui(ui: &mut egui::Ui, kind: DiagramKind, source: &str, cx: &mut Previ
     let ppp = ui.ctx().pixels_per_point();
     match cx.cache.diagram(ui.ctx(), kind, source, ppp) {
         Ok(loaded) => {
-            let available = cx.width;
+            let available = cx.content_width(ui);
             let mut size = loaded.size;
             if size.x > available && size.x > 0.0 {
                 size *= available / size.x;
@@ -316,7 +886,7 @@ fn diagram_ui(ui: &mut egui::Ui, kind: DiagramKind, source: &str, cx: &mut Previ
                 egui::Color32::WHITE,
             );
         }
-        Err(err) => error_block(ui, &err, source, cx),
+        Err(err) => error_block(ui, kind.as_str(), &err, source, cx),
     }
 }
 
@@ -326,7 +896,7 @@ fn code_block_ui(ui: &mut egui::Ui, code: &str, lang: Option<&str>, cx: &mut Pre
     let mut job = egui::text::LayoutJob::default();
     // 按预览宽度折行：预览区通常较窄，硬折行比横向滚动更实用，也避免被裁掉
     job.wrap = egui::text::TextWrapping {
-        max_width: (cx.width - 32.0).max(80.0),
+        max_width: (cx.content_width(ui) - 32.0).max(80.0),
         break_anywhere: true,
         ..Default::default()
     };
@@ -395,7 +965,7 @@ fn image_block_ui(ui: &mut egui::Ui, url: &str, title: &str, alt: &str, cx: &mut
     let path = resolve_path(cx.base_dir.as_deref(), url);
     match cx.cache.image_file(ui.ctx(), &path) {
         Ok(loaded) => {
-            let available = cx.width;
+            let available = cx.content_width(ui);
             let mut size = loaded.size;
             if size.x > available && size.x > 0.0 {
                 size *= available / size.x;
@@ -415,7 +985,7 @@ fn image_block_ui(ui: &mut egui::Ui, url: &str, title: &str, alt: &str, cx: &mut
                 );
             }
         }
-        Err(err) => error_block(ui, &err, url, cx),
+        Err(err) => error_block(ui, "图片", &err, url, cx),
     }
 }
 
@@ -431,144 +1001,39 @@ fn resolve_path(base_dir: Option<&Path>, url: &str) -> PathBuf {
     }
 }
 
-/// 错误块：公式/图表的解析失败在这里显性化（不崩、不静默）。
-fn error_block(ui: &mut egui::Ui, err: &str, source: &str, cx: &mut PreviewCtx<'_>) {
+/// 提示块：不支持的语法 / 解析失败在这里显性化（不崩、不静默，也不做得像系统报错）。
+fn error_block(ui: &mut egui::Ui, kind: &str, err: &str, source: &str, cx: &mut PreviewCtx<'_>) {
+    let first_line = err.lines().next().unwrap_or(err);
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(0xfd, 0xf0, 0xef))
-        .stroke(egui::Stroke::new(1.0, cx.color(cx.theme.error)))
+        .fill(cx.color(md_core::Rgb(0xfa, 0xf7, 0xf2)))
+        .stroke(egui::Stroke::new(1.0, cx.color(md_core::Rgb(0xe4, 0xd6, 0xc3))))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .corner_radius(egui::CornerRadius::same(4))
         .show(ui, |ui| {
             ui.label(
-                egui::RichText::new(err)
-                    .color(cx.color(cx.theme.error))
+                egui::RichText::new(format!("{kind} 未能渲染"))
+                    .color(cx.color(md_core::Rgb(0x8a, 0x6d, 0x3b)))
                     .size(cx.theme.body_px * 0.9),
+            );
+            ui.label(
+                egui::RichText::new(first_line)
+                    .color(cx.color(cx.theme.muted))
+                    .size(cx.theme.body_px * 0.82),
             );
             ui.label(
                 egui::RichText::new(source.trim())
                     .monospace()
-                    .size(cx.theme.code_px * 0.9)
-                    .color(cx.color(cx.theme.muted)),
+                    .color(cx.color(cx.theme.muted))
+                    .size(cx.theme.code_px * 0.85),
             );
         });
     ui.add_space(2.0);
 }
 
-fn paragraph_ui(
-    ui: &mut egui::Ui,
-    inlines: &[Inline],
-    cx: &mut PreviewCtx<'_>,
-    color: Option<egui::Color32>,
-) {
-    let color = color.unwrap_or_else(|| cx.color(cx.theme.text));
-    paragraph_with(ui, inlines, cx, color, false, None);
-}
+// ---------------------------------------------------------------------------
+// 纯文本段落的 LayoutJob 路径（保留可选中）
+// ---------------------------------------------------------------------------
 
-fn paragraph_with(
-    ui: &mut egui::Ui,
-    inlines: &[Inline],
-    cx: &mut PreviewCtx<'_>,
-    color: egui::Color32,
-    strong: bool,
-    max_width: Option<f32>,
-) {
-    let size = cx.body_size();
-    let has_atom = inlines
-        .iter()
-        .any(|inline| matches!(inline, Inline::Math { .. } | Inline::Image { .. }));
-    let wrap_width = max_width.unwrap_or(cx.width);
-
-    if !has_atom {
-        let mut links = Vec::new();
-        let job = build_job(inlines, cx, size, color, strong, wrap_width, &mut links);
-        let response = ui.add(egui::Label::new(job.clone()).selectable(true));
-        handle_links(ui, &response, job, links);
-        return;
-    }
-
-    // 含行内公式/图片：按"文本段 + 原子"分段，文本段自然尺寸并排，原子就地画位图
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let mut run: Vec<Inline> = Vec::new();
-        for inline in inlines {
-            match inline {
-                Inline::Math { tex, display } => {
-                    if !run.is_empty() {
-                        let mut links = Vec::new();
-                        let job = build_job(
-                            &run,
-                            cx,
-                            size,
-                            color,
-                            strong,
-                            f32::INFINITY,
-                            &mut links,
-                        );
-                        let response = ui.add(egui::Label::new(job.clone()).selectable(true));
-                        handle_links(ui, &response, job, links);
-                        run.clear();
-                    }
-                    inline_math_ui(ui, tex, *display, cx);
-                }
-                Inline::Image { url, alt, .. } => {
-                    if !run.is_empty() {
-                        let mut links = Vec::new();
-                        let job = build_job(
-                            &run,
-                            cx,
-                            size,
-                            color,
-                            strong,
-                            f32::INFINITY,
-                            &mut links,
-                        );
-                        ui.add(egui::Label::new(job.clone()).selectable(true));
-                        run.clear();
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("🖼 {alt}"))
-                            .size(size * 0.9)
-                            .color(cx.color(cx.theme.muted)),
-                    );
-                    let _ = url;
-                }
-                other => run.push(other.clone()),
-            }
-        }
-        if !run.is_empty() {
-            let mut links = Vec::new();
-            let job = build_job(&run, cx, size, color, strong, f32::INFINITY, &mut links);
-            ui.add(egui::Label::new(job.clone()).selectable(true));
-        }
-    });
-}
-
-fn inline_math_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCtx<'_>) {
-    let ppp = ui.ctx().pixels_per_point();
-    match cx
-        .cache
-        .math(ui.ctx(), tex, display, cx.theme.math_px * ppp, cx.theme.text.tuple())
-    {
-        Ok(loaded) => {
-            let (rect, _) = ui.allocate_exact_size(loaded.size, egui::Sense::hover());
-            ui.painter().image(
-                loaded.texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        }
-        Err(err) => {
-            ui.label(
-                egui::RichText::new(format!("〔{err}〕"))
-                    .size(cx.theme.body_px * 0.85)
-                    .color(cx.color(cx.theme.error)),
-            );
-        }
-    }
-}
-
-/// 一次链接点击命中区域（byte range + URL）。
 struct LinkHit {
     url: String,
     start_byte: usize,
@@ -592,22 +1057,23 @@ fn build_job(
     };
     let bold_family = egui::FontFamily::Name("bold".into());
     let base = egui::TextFormat {
-        font_id: egui::FontId::new(size, egui::FontFamily::Proportional),
+        font_id: egui::FontId::new(
+            size,
+            if strong {
+                bold_family.clone()
+            } else {
+                egui::FontFamily::Proportional
+            },
+        ),
         color,
-        italics: false,
         ..Default::default()
     };
-    let strong_format = egui::TextFormat {
-        font_id: egui::FontId::new(size, bold_family.clone()),
-        color,
-        ..Default::default()
-    };
-    push_inlines(&mut job, inlines, cx, size, color, strong, &base, &strong_format, links);
+    push_job_inlines(&mut job, inlines, cx, size, color, strong, &base, links);
     job
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_inlines(
+fn push_job_inlines(
     job: &mut egui::text::LayoutJob,
     inlines: &[Inline],
     cx: &PreviewCtx<'_>,
@@ -615,132 +1081,82 @@ fn push_inlines(
     color: egui::Color32,
     strong: bool,
     base: &egui::TextFormat,
-    strong_format: &egui::TextFormat,
     links: &mut Vec<LinkHit>,
 ) {
     let bold_family = egui::FontFamily::Name("bold".into());
     for inline in inlines {
         match inline {
-            Inline::Text(text) => {
-                let format = if strong { strong_format.clone() } else { base.clone() };
-                job.append(text, 0.0, format);
-            }
+            Inline::Text(text) => job.append(text, 0.0, base.clone()),
             Inline::SoftBreak => job.append(" ", 0.0, base.clone()),
             Inline::HardBreak => job.append("\n", 0.0, base.clone()),
-            Inline::Code(code) => {
-                job.append(
-                    code,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::monospace(size * 0.92),
-                        color: cx.color(cx.theme.code_text),
-                        background: cx.color(cx.theme.inline_code_bg),
-                        expand_bg: 1.5,
-                        ..Default::default()
-                    },
-                );
-            }
+            Inline::Code(code) => job.append(
+                code,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(size * 0.92),
+                    color: cx.color(cx.theme.code_text),
+                    background: cx.color(cx.theme.inline_code_bg),
+                    expand_bg: 1.5,
+                    ..Default::default()
+                },
+            ),
             Inline::Emph(children) => {
-                let italic = egui::TextFormat {
+                let format = egui::TextFormat {
                     italics: true,
-                    ..if strong { strong_format.clone() } else { base.clone() }
+                    ..base.clone()
                 };
-                push_inlines(
-                    job,
-                    children,
-                    cx,
-                    size,
-                    color,
-                    strong,
-                    &italic,
-                    strong_format,
-                    links,
-                );
+                push_job_inlines(job, children, cx, size, color, strong, &format, links);
             }
             Inline::Strong(children) => {
-                let strong_fmt = egui::TextFormat {
+                let format = egui::TextFormat {
                     font_id: egui::FontId::new(size, bold_family.clone()),
                     color,
                     ..Default::default()
                 };
-                push_inlines(
-                    job,
-                    children,
-                    cx,
-                    size,
-                    color,
-                    true,
-                    &strong_fmt,
-                    &strong_fmt,
-                    links,
-                );
+                push_job_inlines(job, children, cx, size, color, true, &format, links);
             }
             Inline::Strike(children) => {
-                let strike = egui::TextFormat {
+                let format = egui::TextFormat {
                     strikethrough: egui::Stroke::new(1.0, color),
                     ..base.clone()
                 };
-                push_inlines(
-                    job,
-                    children,
-                    cx,
-                    size,
-                    color,
-                    strong,
-                    &strike,
-                    strong_format,
-                    links,
-                );
+                push_job_inlines(job, children, cx, size, color, strong, &format, links);
             }
             Inline::Link { url, children } => {
                 let start_byte = job.text.len();
-                let link_format = egui::TextFormat {
+                let format = egui::TextFormat {
                     color: cx.color(cx.theme.link),
                     underline: egui::Stroke::new(1.0, cx.color(cx.theme.link)),
                     ..base.clone()
                 };
-                push_inlines(
-                    job,
-                    children,
-                    cx,
-                    size,
-                    color,
-                    strong,
-                    &link_format,
-                    strong_format,
-                    links,
-                );
+                push_job_inlines(job, children, cx, size, color, strong, &format, links);
                 links.push(LinkHit {
                     url: url.clone(),
                     start_byte,
                     end_byte: job.text.len(),
                 });
             }
-            Inline::Image { alt, .. } => {
-                job.append(
-                    &format!("🖼 {alt}"),
-                    0.0,
-                    egui::TextFormat {
-                        color: cx.color(cx.theme.muted),
-                        ..base.clone()
-                    },
-                );
-            }
-            Inline::Math { tex, .. } => {
-                job.append(
-                    &format!(" ${tex}$ "),
-                    0.0,
-                    egui::TextFormat {
-                        color: cx.color(cx.theme.code_text),
-                        ..base.clone()
-                    },
-                );
-            }
+            Inline::Image { alt, .. } => job.append(
+                &format!("🖼 {alt}"),
+                0.0,
+                egui::TextFormat {
+                    color: cx.color(cx.theme.muted),
+                    ..base.clone()
+                },
+            ),
+            Inline::Math { tex, .. } => job.append(
+                &format!(" ${tex}$ "),
+                0.0,
+                egui::TextFormat {
+                    color: cx.color(cx.theme.code_text),
+                    ..base.clone()
+                },
+            ),
         }
     }
 }
 
-/// 让预览里的链接可以点开（命中检测基于 galley 的字符位置）。
+/// 让纯文本段落里的链接可以点开（命中检测基于 galley 的字符位置）。
 fn handle_links(
     ui: &mut egui::Ui,
     response: &egui::Response,
@@ -781,4 +1197,156 @@ fn job_char_index(byte: usize, text: &str) -> usize {
 
 fn epaint_cursor(char_index: usize) -> egui::text::CCursor {
     egui::text::CCursor::new(char_index)
+}
+
+/// 把 HTML 片段剥成纯文本（原始 HTML 块用：不自绘任意 HTML，但别把标签当正文显示）。
+fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag.clear();
+            }
+            '>' => {
+                in_tag = false;
+                let name: String = tag
+                    .trim_start_matches('/')
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                // 换行/块级标签 → 真正的换行，其它标签直接丢弃
+                if matches!(
+                    name.as_str(),
+                    "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                ) {
+                    out.push('\n');
+                }
+            }
+            _ if in_tag => tag.push(ch),
+            _ => out.push(ch),
+        }
+    }
+    let text = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    // 去掉整行空白
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_mixed_cjk_and_ascii() {
+        let chunks = chunk_text("中文 Rust 代码");
+        assert_eq!(chunks, vec!["中", "文", " ", "Rust", " ", "代", "码"]);
+    }
+
+    /// 同一行里"文字 + 公式"必须共用一条基线（这是用户反馈的第 2 条问题）。
+    #[test]
+    fn text_and_bitmap_share_baseline() {
+        let ctx = egui::Context::default();
+        let text = ctx.fonts_mut(|fonts| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap = egui::text::TextWrapping::no_max_width();
+            job.append(
+                "文字",
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(16.0),
+                    color: egui::Color32::BLACK,
+                    ..Default::default()
+                },
+            );
+            fonts.layout_job(job)
+        });
+        let texture = ctx.load_texture(
+            "t",
+            egui::ColorImage::filled([4, 30], egui::Color32::BLACK),
+            egui::TextureOptions::NEAREST,
+        );
+        let atoms = vec![
+            Atom {
+                kind: AtomKind::Text(TextAtom {
+                    galley: text.clone(),
+                }),
+                link: None,
+            },
+            Atom {
+                kind: AtomKind::Bitmap {
+                    texture,
+                    size: egui::vec2(30.0, 30.0),
+                    // 公式基线在图片内部 22pt 处
+                    ascent: 22.0,
+                },
+                link: None,
+            },
+        ];
+        let flow = layout_flow(&atoms, 400.0);
+        assert_eq!(flow.items.len(), 2);
+        let text_baseline = flow.items[0].pos.y + atoms[0].ascent();
+        let math_baseline = flow.items[1].pos.y + atoms[1].ascent();
+        assert!(
+            (text_baseline - math_baseline).abs() < 0.01,
+            "文字基线 {} 与公式基线 {} 不一致",
+            text_baseline,
+            math_baseline
+        );
+        // 行高必须容纳两者，不能把公式裁掉
+        assert!(flow.height >= 30.0);
+    }
+
+    /// 折行后每行宽度都不超过可用宽度（表格格子里尤其重要）。
+    #[test]
+    fn wraps_within_available_width() {
+        let ctx = egui::Context::default();
+        let mut atoms = Vec::new();
+        for _ in 0..40 {
+            let galley = ctx.fonts_mut(|fonts| {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap = egui::text::TextWrapping::no_max_width();
+                job.append(
+                    "汉字",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(16.0),
+                        color: egui::Color32::BLACK,
+                        ..Default::default()
+                    },
+                );
+                fonts.layout_job(job)
+            });
+            atoms.push(Atom {
+                kind: AtomKind::Text(TextAtom { galley }),
+                link: None,
+            });
+        }
+        let flow = layout_flow(&atoms, 100.0);
+        assert!(flow.width <= 100.0, "行宽 {} 超限", flow.width);
+        let lines = flow
+            .items
+            .iter()
+            .map(|item| item.pos.y.round() as i32)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(lines.len() > 3, "应当折成多行，实际只有 {} 行", lines.len());
+    }
+
+    #[test]
+    fn strips_html_tags() {
+        assert_eq!(strip_html("<div align=\"center\">你好<br/>世界</div>"), "你好\n世界");
+        assert_eq!(strip_html("<div><img src=\"a.png\"></div>"), "");
+    }
 }

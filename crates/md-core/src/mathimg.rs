@@ -31,16 +31,118 @@ fn css_color(fg: (u8, u8, u8)) -> String {
     format!("rgb({},{},{})", fg.0, fg.1, fg.2)
 }
 
+
+/// 解码公式里的 HTML 实体。
+///
+/// 旧版公式由浏览器 DOM 读出来，`&vert;` 这类实体会先被浏览器解码；原生渲染没有这一层，
+/// 需要自己补上，否则 KaTeX 会把 `&vert;` 当成非法字符（`Expected 'EOF', got '&'`）。
+pub fn decode_entities(tex: &str) -> String {
+    if !tex.contains('&') {
+        return tex.to_string();
+    }
+    let mut out = String::with_capacity(tex.len());
+    let mut rest = tex;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        match decode_one(tail) {
+            Some((decoded, consumed)) => {
+                out.push_str(&decoded);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_one(text: &str) -> Option<(String, usize)> {
+    let end = text.find(';')?;
+    if end > 12 {
+        return None;
+    }
+    let body = &text[1..end];
+    let consumed = end + 1;
+    if let Some(number) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        let code = u32::from_str_radix(number, 16).ok()?;
+        return char::from_u32(code).map(|c| (c.to_string(), consumed));
+    }
+    if let Some(number) = body.strip_prefix('#') {
+        let code: u32 = number.parse().ok()?;
+        return char::from_u32(code).map(|c| (c.to_string(), consumed));
+    }
+    let decoded = match body {
+        "vert" => "|",
+        "Vert" => "\\vert ",
+        "amp" | "AMP" => "&",
+        "lt" | "LT" => "<",
+        "gt" | "GT" => ">",
+        "quot" | "QUOT" => "\"",
+        "apos" => "'",
+        "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
+        "times" => "\\times",
+        "divide" => "\\div",
+        "plusmn" => "\\pm",
+        "minus" => "-",
+        "le" | "leq" => "\\le",
+        "ge" | "geq" => "\\ge",
+        "ne" | "neq" => "\\ne",
+        "middot" => "\\cdot",
+        "sdot" => "\\cdot",
+        "infin" => "\\infty",
+        "sum" => "\\sum",
+        "prod" => "\\prod",
+        "int" => "\\int",
+        "radic" => "\\sqrt",
+        "rarr" | "rightarrow" => "\\to",
+        "larr" | "leftarrow" => "\\leftarrow",
+        "harr" | "leftrightarrow" => "\\leftrightarrow",
+        "there4" => "\\therefore",
+        "becaus" => "\\because",
+        "forall" => "\\forall",
+        "exist" => "\\exists",
+        "empty" => "\\emptyset",
+        "isin" => "\\in",
+        "notin" => "\\notin",
+        "sub" => "\\subset",
+        "sup" => "\\supset",
+        "and" => "\\wedge",
+        "or" => "\\vee",
+        "ang" => "\\angle",
+        "perp" => "\\perp",
+        "sim" => "\\sim",
+        "cong" => "\\cong",
+        "asymp" => "\\approx",
+        "equiv" => "\\equiv",
+        "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "zeta" | "eta" | "theta"
+        | "iota" | "kappa" | "lambda" | "mu" | "nu" | "xi" | "omicron" | "pi" | "rho"
+        | "sigma" | "tau" | "upsilon" | "phi" | "chi" | "psi" | "omega" => {
+            return Some((format!("\\{body}"), consumed));
+        }
+        "Alpha" | "Beta" | "Gamma" | "Delta" | "Epsilon" | "Zeta" | "Eta" | "Theta"
+        | "Iota" | "Kappa" | "Lambda" | "Mu" | "Nu" | "Xi" | "Omicron" | "Pi" | "Rho"
+        | "Sigma" | "Tau" | "Upsilon" | "Phi" | "Chi" | "Psi" | "Omega" => {
+            return Some((format!("\\{body}"), consumed));
+        }
+        _ => return None,
+    };
+    Some((decoded.to_string(), consumed))
+}
+
 /// 把 TeX 公式排好版并光栅化为位图。
 ///
 /// * `px_per_em` —— 1em 对应多少像素（一般取当前字号的像素值）
 /// * `fg` —— 未被 `\color` 覆盖时的文字颜色
 pub fn render(tex: &str, display: bool, px_per_em: f64, fg: (u8, u8, u8)) -> Result<Bitmap, String> {
-    let tex = tex.trim();
+    let tex = decode_entities(tex.trim());
     if tex.is_empty() {
         return Err("空公式".to_string());
     }
-    let laid_out = layout(context(), tex, display).map_err(|err| format!("公式解析失败：{err}"))?;
+    let laid_out = layout(context(), &tex, display).map_err(|err| format!("公式解析失败：{err}"))?;
     let raster = rasterize(&laid_out, px_per_em, color(fg)).ok_or_else(|| "公式为空".to_string())?;
     Ok(Bitmap {
         width: raster.width,
@@ -62,11 +164,11 @@ pub fn svg(
     fg: (u8, u8, u8),
     block_width_em: f64,
 ) -> Result<String, String> {
-    let tex = tex.trim();
+    let tex = decode_entities(tex.trim());
     if tex.is_empty() {
         return Err("空公式".to_string());
     }
-    let laid_out = layout(context(), tex, display).map_err(|err| format!("公式解析失败：{err}"))?;
+    let laid_out = layout(context(), &tex, display).map_err(|err| format!("公式解析失败：{err}"))?;
     let paint = css_color(fg);
     Ok(if display {
         katex_native::svg::to_svg_display(&laid_out, px_per_em, &paint, block_width_em)
@@ -77,7 +179,8 @@ pub fn svg(
 
 /// 公式的排版尺寸（em）：(宽, 基线以上高度, 基线以下深度)。
 pub fn measure(tex: &str, display: bool) -> Option<(f64, f64, f64)> {
-    let laid_out = layout(context(), tex.trim(), display).ok()?;
+    let tex = decode_entities(tex.trim());
+    let laid_out = layout(context(), &tex, display).ok()?;
     Some((laid_out.width, laid_out.height, laid_out.depth))
 }
 

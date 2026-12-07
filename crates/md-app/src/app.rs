@@ -105,6 +105,15 @@ pub struct MdApp {
     sync: ScrollSync,
     status: String,
     font_note: String,
+    /// 自检截图：`--screenshot <路径>` 时，稳定 8 帧后截屏存盘并退出
+    shot: Option<ShotRequest>,
+}
+
+/// 自检截图请求（自动化验收用：不依赖窗口层级，程序自己截自己的画面）。
+struct ShotRequest {
+    path: std::path::PathBuf,
+    frame: u32,
+    sent: bool,
 }
 
 impl MdApp {
@@ -118,6 +127,30 @@ impl MdApp {
             style.visuals = egui::Visuals::light();
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         });
+
+        // 命令行给了文件就直接打开，否则开一个空白标签
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let mut shot = None;
+        let mut cli_files: Vec<PathBuf> = Vec::new();
+        let mut index = 0;
+        while index < argv.len() {
+            if argv[index] == "--screenshot" {
+                if let Some(path) = argv.get(index + 1) {
+                    shot = Some(ShotRequest {
+                        path: PathBuf::from(path),
+                        frame: 0,
+                        sent: false,
+                    });
+                }
+                index += 2;
+                continue;
+            }
+            let path = PathBuf::from(&argv[index]);
+            if path.is_file() {
+                cli_files.push(path);
+            }
+            index += 1;
+        }
 
         let mut app = Self {
             tabs: Vec::new(),
@@ -133,14 +166,9 @@ impl MdApp {
             sync: ScrollSync::default(),
             status: font_note.clone(),
             font_note,
+            shot,
         };
 
-        // 命令行给了文件就直接打开，否则开一个空白标签
-        let cli_files: Vec<PathBuf> = std::env::args()
-            .skip(1)
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .collect();
         if cli_files.is_empty() {
             app.push_tab(Document::new("Tab1"));
         } else {
@@ -734,5 +762,48 @@ impl eframe::App for MdApp {
         self.find_panel(&ctx);
         self.apply_actions(&ctx, actions);
         self.update_window_title(&ctx);
+        self.drive_screenshot(&ctx);
+    }
+}
+
+impl MdApp {
+    /// 自检截图：等界面稳定几帧 → 请求一张截图 → 回调里写 PNG 并关窗。
+    ///
+    /// 用 egui 自己的截图通道（`Context::request_screenshot`），不依赖窗口是否在最前，
+    /// 因此可以放在自动化验收里跑。
+    fn drive_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = self.shot.as_mut() else {
+            return;
+        };
+        shot.frame += 1;
+        if shot.frame < 8 {
+            ctx.request_repaint();
+            return;
+        }
+        if shot.sent {
+            ctx.request_repaint();
+            return;
+        }
+        shot.sent = true;
+        let path = shot.path.clone();
+        let inner_ctx = ctx.clone();
+        // 先借用 ctx 发起请求，回调里用克隆出来的 inner_ctx 关窗
+        ctx.request_screenshot(move |image| {
+            let width = image.width() as u32;
+            let height = image.height() as u32;
+            // ColorImage::as_raw / 逐像素取色（0.38 的 pixels 字段是私有的）
+            let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = image[(x as usize, y as usize)];
+                    pixels.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b(), pixel.a()]);
+                }
+            }
+            if let Some(buffer) = image::RgbaImage::from_raw(width, height, pixels) {
+                let _ = buffer.save(&path);
+            }
+            inner_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        ctx.request_repaint();
     }
 }

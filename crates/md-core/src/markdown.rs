@@ -174,8 +174,12 @@ fn inline_of<'a>(node: &'a AstNode<'a>, out: &mut Vec<Inline>) {
         }),
         NodeValue::SoftBreak => out.push(Inline::SoftBreak),
         NodeValue::LineBreak => out.push(Inline::HardBreak),
-        // 内联原始 HTML：原生渲染器当代码文本显示，避免把它当作标记解释
-        NodeValue::HtmlInline(html) => out.push(Inline::Code(html)),
+        // 内联原始 HTML：不做标记解释，但不该把标签本身显示出来
+        // （笔记里常见 <br>、<kbd>、<sup> 之类；旧版交给浏览器，这里是原生渲染）
+        NodeValue::HtmlInline(html) => match inline_html_to_inline(&html) {
+            Some(inline) => out.push(inline),
+            None => {}
+        },
         NodeValue::FootnoteReference(reference) => {
             out.push(Inline::Text(format!("[{}]", reference.name)))
         }
@@ -186,6 +190,20 @@ fn inline_of<'a>(node: &'a AstNode<'a>, out: &mut Vec<Inline>) {
             }
         }
     }
+}
+
+
+/// 把行内 HTML 片段翻译成原生渲染能看到的东西。
+///
+/// * `<br>` / `<br/>` / `</br>` → 硬换行
+/// * 其它标签（`<kbd>`、`<sup>`、`<span style=…>`…）→ 丢弃，只保留标签外的正文，
+///   避免把标签文本当代码显示出来（旧版是交给浏览器解释的）。
+fn inline_html_to_inline(html: &str) -> Option<Inline> {
+    let lowered = html.trim().to_ascii_lowercase();
+    if lowered.starts_with("<br") {
+        return Some(Inline::HardBreak);
+    }
+    None
 }
 
 /// 合并相邻的 `Text`，减少渲染时的 span 数量。
