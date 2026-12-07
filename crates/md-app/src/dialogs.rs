@@ -23,7 +23,10 @@ pub struct FindState {
     pub query: String,
     pub replacement: String,
     pub use_regex: bool,
-    pub replace_all: bool,
+    /// 区分大小写（VNote 的 CaseSensitive）
+    pub case_sensitive: bool,
+    /// 全字匹配（VNote 的 WholeWordOnly）
+    pub whole_word: bool,
     pub matches: Vec<Match>,
     pub index: usize,
     pub error: Option<String>,
@@ -42,6 +45,14 @@ const SNIPPET_CHARS: usize = 96;
 
 impl FindState {
     /// 重新计算匹配（文本或选项变化后调用）。
+    /// 当前的查找选项。
+    pub fn options(&self) -> search::SearchOptions {
+        search::SearchOptions::default()
+            .with_regex(self.use_regex)
+            .with_case_sensitive(self.case_sensitive)
+            .with_whole_word(self.whole_word)
+    }
+
     pub fn refresh(&mut self, text: &str) {
         self.stale = false;
         self.line_starts = line_starts(text);
@@ -52,7 +63,7 @@ impl FindState {
             self.error = None;
             return;
         }
-        match search::find_all(text, &self.query, self.use_regex) {
+        match search::find_all_with(text, &self.query, self.options()) {
             Ok(matches) => {
                 self.error = None;
                 self.rows = matches
@@ -204,8 +215,10 @@ fn row_info(text: &str, starts: &[usize], m: &Match) -> RowInfo {
 pub struct FindUiOutput {
     pub next: bool,
     pub prev: bool,
-    pub replace_one: bool,
     pub replace_all: bool,
+    /// 替换一处后继续找下一处（VNote 的 replaceAndFind）
+    pub replace_and_find: bool,
+    pub replace_one: bool,
     pub close: bool,
     /// 要跳到的命中下标
     pub go_to: Option<usize>,
@@ -214,25 +227,44 @@ pub struct FindUiOutput {
 }
 
 /// 画查找/替换窗口。
+/// 停靠式查找/替换面板（参照 VNote：查找栏嵌在窗口里，不是浮窗）。
+///
+/// 早先用 `egui::Window` 做浮窗，但它会被应用自己的面板内容盖住（本应用的界面是从
+/// `App::ui` 的根 Ui 里用 Panel 铺出来的，浮窗的图层顺序不可靠）。改成右侧停靠面板后，
+/// 由布局分配空间，既不遮挡预览，也不会出现"文字透上来"的观感。
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     state: &mut FindState,
     show_find: &mut bool,
     show_replace: &mut bool,
+    seed: Option<&str>,
 ) -> FindUiOutput {
+    // 打开面板时用编辑区里选中的文字预填（VNote 的 FindAndReplaceWidget2::open(text)）
+    if let Some(seed) = seed {
+        if state.query != seed {
+            state.query = seed.to_string();
+            state.stale = true;
+        }
+    }
     let mut output = FindUiOutput::default();
     if !*show_find && !*show_replace {
         return output;
     }
     let title = if *show_replace { "替换" } else { "查找" };
-    let mut open = true;
-    egui::Window::new(title)
-        .open(&mut open)
-        .collapsible(false)
+    egui::Panel::right("find-panel")
         .resizable(true)
-        .default_width(460.0)
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-24.0, 96.0))
-        .show(ctx, |ui| {
+        .default_size(400.0)
+        .min_size(320.0)
+        .max_size(640.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("关闭").on_hover_text("Esc").clicked() {
+                        output.close = true;
+                    }
+                });
+            });
             ui.horizontal(|ui| {
                 ui.label("查找：");
                 let response = ui.add(
@@ -243,7 +275,16 @@ pub fn show(
                 if response.changed() {
                     state.stale = true;
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(38.0);
                 if ui.checkbox(&mut state.use_regex, "正则").changed() {
+                    state.stale = true;
+                }
+                if ui.checkbox(&mut state.case_sensitive, "区分大小写").changed() {
+                    state.stale = true;
+                }
+                if ui.checkbox(&mut state.whole_word, "全字匹配").changed() {
                     state.stale = true;
                 }
             });
@@ -273,7 +314,14 @@ pub fn show(
                     if ui.button("替换").clicked() {
                         output.replace_one = true;
                     }
-                    ui.checkbox(&mut state.replace_all, "全部");
+                    if ui
+                        .button("替换并查找")
+                        .on_hover_text("替换当前命中，并自动跳到下一处")
+                        .clicked()
+                    {
+                        output.replace_one = true;
+                        output.replace_and_find = true;
+                    }
                     if ui.button("全部替换").clicked() {
                         output.replace_all = true;
                     }
@@ -282,6 +330,12 @@ pub fn show(
             if let Some(err) = &state.error {
                 ui.label(
                     egui::RichText::new(err)
+                        .color(egui::Color32::from_rgb(0xc0, 0x39, 0x2b))
+                        .small(),
+                );
+            } else if !state.query.is_empty() && state.matches.is_empty() {
+                ui.label(
+                    egui::RichText::new("没有找到匹配项")
                         .color(egui::Color32::from_rgb(0xc0, 0x39, 0x2b))
                         .small(),
                 );
@@ -349,9 +403,6 @@ pub fn show(
                 });
             }
         });
-    if !open {
-        output.close = true;
-    }
     if output.close {
         *show_find = false;
         *show_replace = false;

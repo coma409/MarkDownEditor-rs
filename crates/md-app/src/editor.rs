@@ -17,12 +17,83 @@ pub struct EditorOutput {
     pub line_jump_offset: Option<f32>,
 }
 
+/// 编辑器里的一处高亮（字符下标，和 egui 的 `CCursor` 一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    pub start: usize,
+    pub end: usize,
+    /// 是否是"当前命中"（用更醒目的底色，其余命中用浅黄）
+    pub current: bool,
+}
+
+fn plain_format(font: &egui::FontId, ui: &egui::Ui) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: font.clone(),
+        color: ui.visuals().text_color(),
+        ..Default::default()
+    }
+}
+
+/// 字符范围 → 字节范围（一次线性扫描）。
+///
+/// 命中位置是字符下标（egui 的 `CCursor` 用它），而 `LayoutJob` 要按字节切片。
+/// 先按字符位置把所有端点排好序，扫一遍文本逐个兑现，避免每个命中都 `chars().nth()`
+/// 造成 O(n²)——这是"命中上万处时仍然不卡"的前提。
+fn byte_ranges(text: &str, highlights: &[Highlight]) -> Vec<(usize, usize, bool)> {
+    if highlights.is_empty() {
+        return Vec::new();
+    }
+    // (字符位置, 是否起点, 是否当前命中)；同一位置先处理终点，相邻命中不会互相吞掉
+    let mut marks: Vec<(usize, bool, bool)> = Vec::with_capacity(highlights.len() * 2);
+    for hit in highlights.iter().filter(|hit| hit.end > hit.start) {
+        marks.push((hit.start, true, hit.current));
+        marks.push((hit.end, false, hit.current));
+    }
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    marks.sort_by_key(|(pos, is_start, _)| (*pos, !*is_start));
+
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(highlights.len());
+    let mut open: Option<(usize, bool)> = None;
+    let mut next = 0usize;
+    let mut char_pos = 0usize;
+
+    for (byte, _ch) in text.char_indices() {
+        while next < marks.len() && marks[next].0 == char_pos {
+            let (_, is_start, current) = marks[next];
+            if is_start {
+                open = Some((byte, current));
+            } else if let Some((start_byte, current)) = open.take() {
+                out.push((start_byte, byte, current));
+            }
+            next += 1;
+        }
+        char_pos += 1;
+    }
+    // 落尾：`end == 字符总数` 的终点在这里兑现
+    let tail = text.len();
+    while next < marks.len() {
+        let (_, is_start, current) = marks[next];
+        if is_start {
+            open = Some((tail, current));
+        } else if let Some((start_byte, current)) = open.take() {
+            out.push((start_byte, tail, current));
+        }
+        next += 1;
+    }
+    out
+}
+
 /// 画编辑区并返回滚动/修改信息。
 ///
 /// `jump_to_char` 是"跳到某个字符位置"的请求（查找结果跳转用）：用 `TextEdit` 已经排好的
 /// galley 查出该字符的光标矩形，算出目标滚动偏移交给调用方在下一帧精确落位。
 /// 不重排文本、也不走 `ui.scroll_to_rect`（那条路会与 TextEdit 自己的"保持光标可见"互相覆盖，
 /// 表现为"跳过去又被拉回来"）。
+///
+/// `highlights` 是查找命中的高亮（参考 VNote `VTextEdit` 的 SearchConfig：命中处上底色，
+/// 当前命中用另一种颜色）。为空时不装自定义 layouter，保持默认排版路径。
 pub fn show(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -30,6 +101,7 @@ pub fn show(
     force_offset: Option<f32>,
     jump_to_char: Option<usize>,
     jump_to_line: Option<usize>,
+    highlights: &[Highlight],
 ) -> EditorOutput {
     let mut area = egui::ScrollArea::vertical()
         .id_salt(id.with("scroll"))
@@ -37,16 +109,55 @@ pub fn show(
     if let Some(offset) = force_offset {
         area = area.vertical_scroll_offset(offset);
     }
+    // 命中范围先换算成字节区间（一次性），layouter 里只按区间切片。
+    // 必须在构造 TextEdit（它会 &mut text）之前算。
+    let ranges = std::sync::Arc::new(byte_ranges(text, highlights));
     let output = area.show(ui, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        let out = egui::TextEdit::multiline(text)
+        let mut edit = egui::TextEdit::multiline(text)
             .id(id.with("text"))
             .font(egui::TextStyle::Monospace)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(48)
-            .lock_focus(true)
-            .show(ui);
+            .lock_focus(true);
+        let mut layouter_holder;
+        if !ranges.is_empty() {
+            let ranges = ranges.clone();
+            // egui 0.38 的 `layouter` 要求 `&mut dyn FnMut`，所以闭包得活过这个表达式
+            layouter_holder =
+                move |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let text = buffer.as_str();
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = wrap_width;
+                    let mut cursor = 0usize;
+                    for &(start, end, current) in ranges.iter() {
+                        let start = start.max(cursor).min(text.len());
+                        let end = end.min(text.len());
+                        if start > cursor {
+                            job.append(&text[cursor..start], 0.0, plain_format(&font, ui));
+                        }
+                        if end > start {
+                            let mut format = plain_format(&font, ui);
+                            // 当前命中用琥珀色，其余命中用浅黄（参照 VNote 的 SearchConfig 观感）
+                            format.background = if current {
+                                egui::Color32::from_rgb(0xff, 0xc0, 0x2c)
+                            } else {
+                                egui::Color32::from_rgb(0xff, 0xe2, 0x8c)
+                            };
+                            job.append(&text[start..end], 0.0, format);
+                        }
+                        cursor = end.max(cursor);
+                    }
+                    if cursor < text.len() {
+                        job.append(&text[cursor..], 0.0, plain_format(&font, ui));
+                    }
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+            edit = edit.layouter(&mut layouter_holder);
+        }
+        let out = edit.show(ui);
         let mut computed_jump = None;
         let mut computed_line_jump = None;
         if let Some(line) = jump_to_line {
@@ -262,5 +373,48 @@ mod line_tests {
         assert_eq!(char_offset_of_line(text, 2), Some(2));
         assert_eq!(char_offset_of_line(text, 3), Some(5));
         assert_eq!(char_offset_of_line(text, 4), Some(9));
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+
+    #[test]
+    fn byte_ranges_maps_chars_to_bytes() {
+        let text = "abc关键词def";
+        let got = byte_ranges(
+            text,
+            &[Highlight {
+                start: 3,
+                end: 6,
+                current: true,
+            }],
+        );
+        assert_eq!(got.len(), 1, "应有一处高亮: {got:?}");
+        assert_eq!(&text[got[0].0..got[0].1], "关键词");
+        assert!(got[0].2, "应标记为当前命中");
+    }
+
+    #[test]
+    fn byte_ranges_handles_several_and_tail() {
+        let text = "ab_cd_ef";
+        let got = byte_ranges(
+            text,
+            &[
+                Highlight { start: 0, end: 2, current: false },
+                Highlight { start: 3, end: 5, current: false },
+                Highlight { start: 6, end: 8, current: true },
+            ],
+        );
+        let parts: Vec<&str> = got.iter().map(|(s, e, _)| &text[*s..*e]).collect();
+        assert_eq!(parts, vec!["ab", "cd", "ef"]);
+        assert!(got[2].2, "最后一处是当前命中");
+    }
+
+    #[test]
+    fn byte_ranges_empty_input() {
+        assert!(byte_ranges("abc", &[]).is_empty());
+        assert!(byte_ranges("", &[Highlight { start: 0, end: 0, current: false }]).is_empty());
     }
 }

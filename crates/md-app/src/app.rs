@@ -225,6 +225,7 @@ impl MdApp {
         let mut scroll_to: Option<f32> = None;
         let mut find_query: Option<String> = None;
         let mut find_hit: Option<usize> = None;
+        let mut show_replace_panel = false;
         let mut sim_edit: Option<u32> = None;
         let mut sim_scroll_editor: Option<f32> = None;
         let mut sim_user_editor: Option<usize> = None;
@@ -274,6 +275,12 @@ impl MdApp {
             if argv[index] == "--find" {
                 find_query = argv.get(index + 1).cloned();
                 index += 2;
+                continue;
+            }
+            if argv[index] == "--find-replace" {
+                // 自检：查找面板以"替换"形态打开
+                show_replace_panel = true;
+                index += 1;
                 continue;
             }
             if argv[index] == "--find-hit" {
@@ -381,6 +388,9 @@ impl MdApp {
         }
         if let Some(line) = sim_user_preview {
             app.sim_user_preview = Some(line);
+        }
+        if show_replace_panel {
+            app.show_replace = true;
         }
         if let Some(path) = trace_path {
             app.trace = std::fs::File::create(path).ok();
@@ -652,6 +662,7 @@ impl MdApp {
         }
         let mut forced_editor = (force_editor.is_some() && !simulate_editor)
             || editor_jump_line.is_some();
+
         if let Some(offset) = self.shot_scroll.take() {
             self.tabs[index].scroll_preview = offset;
             self.sync.preview_to_px = Some(offset);
@@ -687,6 +698,30 @@ impl MdApp {
                         0.0,
                         egui::Color32::from_rgb(0xfa, 0xfa, 0xfa),
                     );
+            // 查找命中高亮：只在查找面板打开、且命中数量与文本规模都可控时做
+            // （参考 VNote 的 SearchConfig 上底色，但上千处命中时自定义 layouter 的重排开销不划算）
+            let highlights: Vec<editor::Highlight> = if self.show_find || self.show_replace {
+                const MAX_HIGHLIGHTS: usize = 400;
+                const MAX_TEXT: usize = 400_000;
+                if self.find.query.is_empty() || self.find.matches.len() > MAX_HIGHLIGHTS
+                    || tab.doc.text.len() > MAX_TEXT
+                {
+                    Vec::new()
+                } else {
+                    self.find
+                        .matches
+                        .iter()
+                        .enumerate()
+                        .map(|(index, hit)| editor::Highlight {
+                            start: search::byte_to_char(&tab.doc.text, hit.start),
+                            end: search::byte_to_char(&tab.doc.text, hit.end),
+                            current: index == self.find.index,
+                        })
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
                     let out = editor::show(
                         ui,
                         &mut tab.doc.text,
@@ -694,6 +729,7 @@ impl MdApp {
                         force_editor,
                         jump_target,
                         editor_jump_line,
+                        &highlights,
                     );
                     edited = out.changed;
                     tab.scroll_editor = out.offset;
@@ -859,6 +895,25 @@ impl MdApp {
         }
     }
 
+    /// 取编辑区当前选中的文字（没有选区或选区太大就返回 None）。
+    fn editor_selection(&self, ctx: &egui::Context, text: &str) -> Option<String> {
+        let tab = self.tabs.get(self.active.min(self.tabs.len().saturating_sub(1)))?;
+        let id = egui::Id::unique(("editor", tab.id)).with("text");
+        let state = egui::widgets::text_edit::TextEditState::load(ctx, id)?;
+        let range = state.cursor.char_range()?;
+        // egui 0.38 用 `CharIndex(pub usize)` 包装字符下标，取 .0 拿回 usize
+        let start = range.primary.index.0.min(range.secondary.index.0);
+        let end = range.primary.index.0.max(range.secondary.index.0);
+        if start == end {
+            return None;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        if end > chars.len() || end - start > 200 {
+            return None;
+        }
+        Some(chars[start..end].iter().collect())
+    }
+
     /// 查找定位后，让预览也滚到命中那一行附近（按行号锚定，不按比例）。
     fn follow_find_line(&mut self) {
         if let Some(line) = self.find.current_line() {
@@ -895,7 +950,8 @@ impl MdApp {
         });
     }
 
-    fn find_panel(&mut self, ctx: &egui::Context) {
+    fn find_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if !self.show_find && !self.show_replace {
             return;
         }
@@ -915,7 +971,15 @@ impl MdApp {
             }
             self.follow_find_line();
         }
-        let output = dialogs::show(ctx, &mut self.find, &mut self.show_find, &mut self.show_replace);
+        // 编辑区当前选中的文字（打开查找面板时预填，VNote 的做法）
+        let seed = self.editor_selection(&ctx, &text);
+        let output = dialogs::show(
+            ui,
+            &mut self.find,
+            &mut self.show_find,
+            &mut self.show_replace,
+            seed.as_deref(),
+        );
         let mut current_range = None;
         if output.next {
             let total = self.find.matches.len();
@@ -956,13 +1020,24 @@ impl MdApp {
                 let text = tab.doc.text.clone();
                 self.find.refresh(&text);
                 self.status = "已替换 1 处".to_string();
+                if output.replace_and_find {
+                    // VNote 的 replaceAndFind：替换后直接跳到下一处，方便连续替换
+                    let total = self.find.matches.len();
+                    if total > 0 {
+                        let text_now = self.tabs[self.active].doc.text.clone();
+                        if let Some((start, end)) = self.find.current_char_range(&text_now) {
+                            self.tabs[self.active].pending_selection = Some((start, end));
+                        }
+                        self.follow_find_line();
+                    }
+                }
             }
         }
         if output.replace_all {
-            match search::replace_all(
+            match search::replace_all_with(
                 &text,
                 &self.find.query,
-                self.find.use_regex,
+                self.find.options(),
                 &self.find.replacement,
             ) {
                 Ok(new_text) => {
@@ -1165,10 +1240,11 @@ impl eframe::App for MdApp {
         self.menu_bar(ui, &mut actions);
         self.tab_bar(ui, &mut actions);
         self.status_bar(ui);
+        // 查找面板是停靠式（右侧），必须在编辑器/预览面板之前创建，布局才分得开
+        self.find_panel(ui);
         let panes_start = std::time::Instant::now();
         self.panes(ui);
         let panes_ms = panes_start.elapsed().as_secs_f32() * 1000.0;
-        self.find_panel(&ctx);
         self.apply_actions(&ctx, actions);
 
         // 自检：模拟用户滚动某一侧——把该侧直接挪到目标行，但**不**标记成程序化滚动，

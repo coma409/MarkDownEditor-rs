@@ -123,6 +123,61 @@ md-app.exe 笔记.md --find 关键词 --find-hit 4 --screenshot "%TEMP%\jump.png
 # 同目录会生成 jump.txt，里面记录 editor_scroll / find_line 等，便于回归比对
 ```
 
+## 同步滚动：按行号锚定（对齐 VNote 的实现路径）
+
+旧实现是**按滚动比例**联动，代码块/表格/公式高度不均匀时误差会累积，滚到文档后面就跑偏。
+现在改成 VNote 的做法（`markdownviewwindow2.cpp` 的 `syncEditorPositionToPreview`，
+以及 `nodelinemapper.js` 的 `getViewYOfLine` / `data-source-line`）：
+
+1. **解析时记下每个块的源码起始行**（`md_core::parse_with_lines`，用 comrak 的 `sourcepos`）。
+2. **编辑区报出"视口顶部行号"**：按 galley 显示了行的 `ends_with_newline` 数出逻辑行
+   （折行的长句不会数错），见 `editor::top_visible_line`。
+3. **预览按行号落位**：`LayoutCache::y_of_line` 二分出"起始行 ≤ 目标行"的最后一个块，
+   取它的 y 作为滚动目标；反向则取"预览顶部块的起始行"让编辑区滚到那一行。
+4. 防回环不靠"静音若干帧"的计时猜测，而是看**本帧谁被程序化强制了**：被强制的一侧
+   一律不算"用户滚动"，所以联动只发生一次，不会来回推。
+
+实测（`EIT.md` 前 3000 行切片，release）：
+
+| 操作 | 结果 |
+|---|---|
+| 用户滚预览到第 1334 行 | 预览顶部块 = 第 1311 行 → **编辑区顶部行号 = 1311**（精确一致） |
+| 用户滚编辑区到第 1334 行 | 编辑区顶部 1393 → 预览顶部块起始行 1367（含 1393 的那一块） |
+
+顺带修掉一个隐蔽的体验问题：eframe 默认会把 egui 内存（含每个 `ScrollArea` 的偏移）
+持久化到 `%APPDATA%\rust-markdown-editor`，于是**打开新文档会停在上次那篇的滚动位置**。
+现在关掉内存持久化（窗口尺寸仍持久化）。
+
+自检命令：
+
+```powershell
+md-app.exe 大文件.md --sim-user-editor 1334 --trace-scroll "%TEMP%\sync.csv" --profile 20
+md-app.exe 大文件.md --sim-user-preview 1334 --trace-scroll "%TEMP%\sync.csv" --profile 20
+# trace 列：frame,editor,editor_max,preview,forced_preview,preview_first_block,
+#           editor_top_line,preview_block_line,forced_editor,...
+```
+
+## 查找 / 替换：对齐 VNote 的能力面
+
+VNote 的 `FindAndReplaceWidget2` 有一整套查找选项与编辑器内高亮，这里补齐了同一组能力：
+
+| VNote 的能力（出处） | 本项目的落地 |
+|---|---|
+| `CaseSensitive` / `WholeWordOnly` / 正则三个选项（`findoptions.h`） | 查找面板里三个复选框；`md_core::search::SearchOptions` 落地。全字匹配在 Rust 正则没有 lookaround 的前提下改成"命中后检查前后字符"，对 CJK 同样可靠 |
+| `replaceAndFind`（替换并继续找） | 「替换并查找」按钮：替换后自动跳到下一处 |
+| `open(text)`：打开时带入选中文本 | 打开查找面板时用编辑区**当前选中的文字**预填 |
+| `setFindTextNoMatch`：无匹配时输入框标红 | 面板里显示红字「没有找到匹配项」 |
+| `VTextEdit` 的 `SearchConfig`：编辑器内高亮全部命中 | 自定义 `layouter` 上底色：**当前命中琥珀色、其余浅黄**。字符→字节换算用一次线性扫描（`editor::byte_ranges`），避免上万处命中时的 O(n²) |
+| 结果列表可点击跳转 | 结果列表显示行号 + 上下文，双击跳转并选中（见上节） |
+
+高亮有上限：命中超过 400 处、或正文超过 40 万字符时不装自定义 layouter（否则每帧都要
+重建 LayoutJob），此时只靠结果列表定位。`EIT.md` 里搜「的」有 4.9 万处命中，帧耗时仍在
+**1 ms 上下**（自检 `--find 的 --profile 30`）。
+
+面板形态也跟 VNote 一致：查找栏是**停靠在右侧的面板**，不是浮窗——浮窗会被应用自己的
+面板盖住（本应用的界面是从 `App::ui` 的根 Ui 用 Panel 铺出来的，浮窗图层顺序不可靠），
+停靠面板由布局分配空间，既不遮挡内容也不会出现"文字透上来"。
+
 ## 公式渲染：借鉴 VNote 的做法
 
 读 VNote（`vnotex/vnote`，Qt/C++）的源码后，照做了它处理"重内容"的两条思路：
@@ -174,7 +229,7 @@ md-app.exe 笔记.md --find 关键词 --find-hit 4 --screenshot "%TEMP%\jump.png
 ## 功能
 
 - 多标签页：新建、切换、双击标题重命名、关闭（`×`）
-- 左右分栏（可拖动分隔条）＋ **滚动同步**（按比例联动，沿用旧版思路）
+- 左右分栏（可拖动分隔条）＋ **滚动同步**（按源码行号锚定，见下节）
 - 实时预览：标题、段落、加粗/斜体/删除线、行内代码、链接（可点击）、引用、有序/无序/任务列表、GFM 表格、代码块高亮、图片、行内与行间公式、Mermaid、PlantUML
 - **自动渲染开关**（`Alt+Enter`）；关闭后按 `Ctrl+R` 手动渲染
 - 文件：打开（多选）、保存、另存为（`.md` 或 `.html`）、全部保存、**导出 HTML**

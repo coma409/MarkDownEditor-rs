@@ -22,32 +22,101 @@ impl Match {
     }
 }
 
-fn build(needle: &str, is_regex: bool) -> Result<Regex, String> {
-    let pattern = if is_regex {
+/// 查找选项（对应 VNote `FindOptions`：大小写敏感 / 全字匹配 / 正则）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// 是否按正则解释关键词
+    pub is_regex: bool,
+    /// 区分大小写（默认否，与旧版 `new RegExp(term, 'gi')` 一致）
+    pub case_sensitive: bool,
+    /// 全字匹配（对应 VNote 的 WholeWordOnly）
+    pub whole_word: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            is_regex: false,
+            case_sensitive: false,
+            whole_word: false,
+        }
+    }
+}
+
+impl SearchOptions {
+    /// 关掉正则、大小写不敏感（旧行为）
+    pub fn literal() -> Self {
+        Self::default()
+    }
+
+    pub fn with_regex(mut self, yes: bool) -> Self {
+        self.is_regex = yes;
+        self
+    }
+
+    pub fn with_case_sensitive(mut self, yes: bool) -> Self {
+        self.case_sensitive = yes;
+        self
+    }
+
+    pub fn with_whole_word(mut self, yes: bool) -> Self {
+        self.whole_word = yes;
+        self
+    }
+}
+
+fn build(needle: &str, options: SearchOptions) -> Result<Regex, String> {
+    let pattern = if options.is_regex {
         needle.to_string()
     } else {
         regex::escape(needle)
     };
     RegexBuilder::new(&pattern)
-        .case_insensitive(true)
+        .case_insensitive(!options.case_sensitive)
         .multi_line(true)
         .build()
         .map_err(|err| format!("正则表达式无效：{err}"))
 }
 
-/// 找出全部匹配；`needle` 为空或正则非法时返回错误。
-pub fn find_all(haystack: &str, needle: &str, is_regex: bool) -> Result<Vec<Match>, String> {
+/// 找出全部匹配（带选项）。
+pub fn find_all_with(
+    haystack: &str,
+    needle: &str,
+    options: SearchOptions,
+) -> Result<Vec<Match>, String> {
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let regex = build(needle, is_regex)?;
-    Ok(regex
-        .find_iter(haystack)
-        .map(|m| Match {
+    let regex = build(needle, options)?;
+    let mut found: Vec<Match> = Vec::new();
+    for m in regex.find_iter(haystack) {
+        let hit = Match {
             start: m.start(),
             end: m.end(),
-        })
-        .collect())
+        };
+        // 全字匹配：Rust 的 regex 没有 lookaround（`\b` 对中文也不可靠），
+        // 这里在命中后检查前后字符是不是"同类字符"，与 VNote 的 WholeWordOnly 等价
+        if options.whole_word && !is_whole_word(haystack, hit) {
+            continue;
+        }
+        found.push(hit);
+    }
+    Ok(found)
+}
+
+/// 命中两侧是否都是词边界（字母/数字/下划线视为词内字符）。
+fn is_whole_word(haystack: &str, hit: Match) -> bool {
+    fn wordish(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
+    }
+    let before = haystack[..hit.start].chars().next_back();
+    let after = haystack[hit.end..].chars().next();
+    !before.is_some_and(wordish) && !after.is_some_and(wordish)
+}
+
+/// 找出全部匹配（默认选项：非正则、忽略大小写）。
+pub fn find_all(haystack: &str, needle: &str, is_regex: bool) -> Result<Vec<Match>, String> {
+    find_all_with(haystack, needle, SearchOptions::default().with_regex(is_regex))
 }
 
 /// "下一处"：从 `from` 往后找第一个起点 >= from 的匹配，找不到则回到第一处。
@@ -88,10 +157,25 @@ pub fn replace_at(text: &str, matches: &[Match], index: usize, replacement: &str
 
 /// 替换全部匹配。
 pub fn replace_all(text: &str, needle: &str, is_regex: bool, replacement: &str) -> Result<String, String> {
+    replace_all_with(
+        text,
+        needle,
+        SearchOptions::default().with_regex(is_regex),
+        replacement,
+    )
+}
+
+/// 替换全部匹配（带选项）。
+pub fn replace_all_with(
+    text: &str,
+    needle: &str,
+    options: SearchOptions,
+    replacement: &str,
+) -> Result<String, String> {
     if needle.is_empty() {
         return Ok(text.to_string());
     }
-    let regex = build(needle, is_regex)?;
+    let regex = build(needle, options)?;
     Ok(regex.replace_all(text, replacement).into_owned())
 }
 
@@ -157,5 +241,67 @@ mod tests {
     #[test]
     fn reports_bad_regex() {
         assert!(find_all("abc", "([a-z", true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn case_sensitive_option() {
+        let text = "Foo foo FOO";
+        let loose = find_all_with(text, "foo", SearchOptions::default()).unwrap();
+        assert_eq!(loose.len(), 3, "默认忽略大小写");
+        let strict = find_all_with(
+            text,
+            "foo",
+            SearchOptions::default().with_case_sensitive(true),
+        )
+        .unwrap();
+        assert_eq!(strict.len(), 1, "区分大小写后只命中一处");
+    }
+
+    #[test]
+    fn whole_word_option() {
+        let text = "cat category cat_ cats cat";
+        let plain = find_all_with(text, "cat", SearchOptions::default()).unwrap();
+        assert_eq!(plain.len(), 5, "不全字时全部命中");
+        let whole = find_all_with(text, "cat", SearchOptions::default().with_whole_word(true))
+            .unwrap();
+        assert_eq!(whole.len(), 2, "全字匹配只认独立的 cat: {}", whole.len());
+    }
+
+    #[test]
+    fn whole_word_works_for_cjk() {
+        let text = "公式公式化算式";
+        let whole = find_all_with(
+            text,
+            "公式",
+            SearchOptions::default().with_whole_word(true),
+        )
+        .unwrap();
+        assert!(whole.is_empty(), "中文里'公式'是'公式化'的前缀，全字匹配不应命中");
+    }
+
+    #[test]
+    fn regex_option_still_works() {
+        let text = "a1 b22 c333";
+        let found = find_all_with(text, r"\d{2,}", SearchOptions::default().with_regex(true))
+            .unwrap();
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn replace_all_respects_options() {
+        let text = "Foo foo";
+        let out = replace_all_with(
+            text,
+            "foo",
+            SearchOptions::default().with_case_sensitive(true),
+            "bar",
+        )
+        .unwrap();
+        assert_eq!(out, "Foo bar");
     }
 }
