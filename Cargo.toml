@@ -40,6 +40,8 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
 ] }
 regex = "1"
+# data: URI 里内嵌图片的 base64 解码
+base64 = "0.22"
 
 # GUI
 eframe = { version = "0.38", features = ["persistence"] }

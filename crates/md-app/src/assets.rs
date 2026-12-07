@@ -52,8 +52,24 @@ enum Entry {
     Failed(String),
 }
 
+/// 一张图片的请求结果。
+pub enum ImageOutcome {
+    Ready(Loaded),
+    /// 正在后台解码：`size` 来自图片头部（精确），据此占位，结果回来不会跳布局
+    Pending { size: egui::Vec2 },
+    Failed(String),
+}
+
 /// 一个公式渲染任务。
 type MathJob = (u64, String, bool, f64, (u8, u8, u8));
+
+/// 一个图片解码任务：(缓存键, 原始字节, 纹理最大边)。
+/// 4K 截图按原分辨率上传会一口气吃掉几十 MB 显存，这里按最大边降采样，
+/// 但**显示尺寸仍按原始像素算**，所以版面不会变。
+type ImageJob = (u64, Vec<u8>, u32);
+
+/// 纹理最大边（像素）。
+const IMAGE_MAX_SIDE: u32 = 2048;
 
 /// 极简工作线程池：UI 线程投任务，工作线程回结果。
 struct Pool {
@@ -99,6 +115,53 @@ impl Pool {
     }
 }
 
+/// 图片解码线程池。图片动辄几十万字节、解码几十毫秒，放 UI 线程会让滚动一顿一顿。
+struct ImagePool {
+    jobs: Sender<ImageJob>,
+    results: Receiver<(u64, Result<(Bitmap, (u32, u32)), String>)>,
+}
+
+impl ImagePool {
+    fn new() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get().clamp(1, 3))
+            .unwrap_or(1);
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ImageJob>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        for index in 0..threads {
+            let rx = Arc::clone(&job_rx);
+            let tx = res_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("md-image-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = match rx.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => break,
+                        };
+                        guard.recv()
+                    };
+                    let Ok((key, bytes, max_side)) = job else {
+                        break;
+                    };
+                    let result = md_core::image::bitmap_from_bytes(&bytes).map(|bitmap| {
+                        let original = (bitmap.width, bitmap.height);
+                        (shrink_for_texture(bitmap, max_side), original)
+                    });
+                    if tx.send((key, result)).is_err() {
+                        break;
+                    }
+                })
+                .ok();
+        }
+        Self {
+            jobs: job_tx,
+            results: res_rx,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AssetCache {
     math: HashMap<u64, Entry>,
@@ -111,13 +174,74 @@ pub struct AssetCache {
     /// 正在后台渲染的公式：key → 精确占位尺寸
     pending: HashMap<u64, (egui::Vec2, f32)>,
     pool: Option<Pool>,
+    /// 正在后台解码的图片：key → 占位尺寸
+    pending_images: HashMap<u64, egui::Vec2>,
+    image_pool: Option<ImagePool>,
 }
 
 impl Drop for AssetCache {
     fn drop(&mut self) {
         // 断开任务通道，工作线程会自行退出
         self.pool = None;
+        self.image_pool = None;
     }
+}
+
+/// 超过 `max_side` 的图按比例缩到 `max_side`（保持宽高比），返回可上传的位图。
+fn shrink_for_texture(bitmap: Bitmap, max_side: u32) -> Bitmap {
+    let longest = bitmap.width.max(bitmap.height);
+    if max_side == 0 || longest <= max_side {
+        return bitmap;
+    }
+    // 先校验字节数与尺寸自洽，这样后面 `from_raw` 不会失败（失败就得把像素丢掉）
+    let expected = bitmap.width as usize * bitmap.height as usize * 4;
+    if bitmap.rgba.len() != expected {
+        return bitmap;
+    }
+    let (width, height) = (bitmap.width, bitmap.height);
+    let Bitmap { rgba, .. } = bitmap;
+    let source = match image::RgbaImage::from_raw(width, height, rgba) {
+        Some(source) => source,
+        None => return Bitmap {
+            width,
+            height,
+            rgba: Vec::new(),
+            premultiplied: false,
+            baseline: None,
+        },
+    };
+    let scale = max_side as f32 / longest as f32;
+    let new_width = ((width as f32 * scale).round() as u32).max(1);
+    let new_height = ((height as f32 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(
+        &source,
+        new_width,
+        new_height,
+        image::imageops::FilterType::Triangle,
+    );
+    Bitmap {
+        width: new_width,
+        height: new_height,
+        rgba: resized.into_raw(),
+        premultiplied: false,
+        baseline: None,
+    }
+}
+
+/// 长串（base64 图片）的廉价指纹：长度 + 头/中/尾各 128 字节。
+fn fingerprint(text: &str) -> u64 {
+    const SPAN: usize = 128;
+    let mut hasher = DefaultHasher::new();
+    text.len().hash(&mut hasher);
+    let bytes = text.as_bytes();
+    let head = &bytes[..bytes.len().min(SPAN)];
+    head.hash(&mut hasher);
+    if bytes.len() > SPAN * 2 {
+        let mid = bytes.len() / 2;
+        bytes[mid..(mid + SPAN).min(bytes.len())].hash(&mut hasher);
+        bytes[bytes.len().saturating_sub(SPAN)..].hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn key(parts: &[&str]) -> u64 {
@@ -194,12 +318,47 @@ impl AssetCache {
         if done > 0 {
             trim(&mut self.math, &mut self.math_order, MATH_CAP);
         }
-        done
+        // 图片解码结果
+        let mut images_done = 0;
+        if let Some(pool) = self.image_pool.as_ref() {
+            loop {
+                match pool.results.try_recv() {
+                    Ok((cache_key, result)) => {
+                        self.pending_images.remove(&cache_key);
+                        match result {
+                            Ok((bitmap, original)) => {
+                                let ppp = ctx.pixels_per_point().max(0.5);
+                                let loaded = Loaded {
+                                    texture: upload(ctx, "md-image", &bitmap),
+                                    size: egui::vec2(
+                                        original.0 as f32 / ppp,
+                                        original.1 as f32 / ppp,
+                                    ),
+                                    baseline: None,
+                                };
+                                self.images.insert(cache_key, Entry::Ready(loaded));
+                            }
+                            Err(err) => {
+                                self.images.insert(cache_key, Entry::Failed(err));
+                            }
+                        }
+                        self.image_order.push_back(cache_key);
+                        images_done += 1;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        if images_done > 0 {
+            trim(&mut self.images, &mut self.image_order, IMAGE_CAP);
+        }
+        done + images_done
     }
 
     /// 是否还有公式在后台渲染（自检截图要等它们落定）。
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.pending_images.is_empty()
     }
 
     /// 公式 → 纹理（**异步**）。
@@ -300,6 +459,45 @@ impl AssetCache {
     }
 
     /// 本地图片文件 → 纹理（网络图片不加载，只提示）。
+    /// `data:` URI 里的内嵌图片 → 纹理（**异步**）。
+    ///
+    /// 尺寸来自图片头（只解 base64 + 读 IHDR，很快），所以占位是精确的；完整解码在
+    /// 工作线程做——一张 base64 图片完整解码要几十毫秒，放 UI 线程会让滚动一顿一顿。
+    pub fn image_uri(&mut self, ctx: &egui::Context, uri: &str) -> ImageOutcome {
+        // 长 base64 串每帧做哈希太贵：用"长度 + 头/中/尾各 128 字节"做指纹
+        let cache_key = fingerprint(uri);
+        match self.images.get(&cache_key) {
+            Some(Entry::Ready(loaded)) => return ImageOutcome::Ready(loaded.clone()),
+            Some(Entry::Failed(err)) => return ImageOutcome::Failed(err.clone()),
+            None => {}
+        }
+        if let Some(size) = self.pending_images.get(&cache_key) {
+            return ImageOutcome::Pending { size: *size };
+        }
+        let probed = match md_core::image::probe_data_uri(uri) {
+            Ok(probed) => probed,
+            Err(err) => {
+                self.images.insert(cache_key, Entry::Failed(err.clone()));
+                self.image_order.push_back(cache_key);
+                trim(&mut self.images, &mut self.image_order, IMAGE_CAP);
+                return ImageOutcome::Failed(err);
+            }
+        };
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let size = egui::vec2(probed.width as f32 / ppp, probed.height as f32 / ppp);
+        if self.image_pool.is_none() {
+            self.image_pool = Some(ImagePool::new());
+        }
+        if let Some(pool) = self.image_pool.as_ref() {
+            if pool.jobs.send((cache_key, probed.bytes, IMAGE_MAX_SIDE)).is_err() {
+                self.image_pool = None;
+            } else {
+                self.pending_images.insert(cache_key, size);
+            }
+        }
+        ImageOutcome::Pending { size }
+    }
+
     pub fn image_file(&mut self, ctx: &egui::Context, path: &Path) -> Result<Loaded, String> {
         let cache_key = key(&["image", &path.to_string_lossy()]);
         match self.images.get(&cache_key) {
@@ -409,5 +607,33 @@ mod tests {
             ),
             "语法错误的公式应当被记为失败"
         );
+    }
+
+    #[test]
+    fn shrink_keeps_aspect_ratio() {
+        let bitmap = Bitmap {
+            width: 3000,
+            height: 1000,
+            rgba: vec![0; 3000 * 1000 * 4],
+            premultiplied: false,
+            baseline: None,
+        };
+        let shrunk = super::shrink_for_texture(bitmap, 2048);
+        assert_eq!(shrunk.width, 2048);
+        assert_eq!(shrunk.height, 683); // 1000 * 2048/3000 = 682.67 → 683
+        assert_eq!(shrunk.rgba.len(), 2048 * 683 * 4);
+    }
+
+    #[test]
+    fn shrink_leaves_small_images_alone() {
+        let bitmap = Bitmap {
+            width: 100,
+            height: 50,
+            rgba: vec![0; 100 * 50 * 4],
+            premultiplied: false,
+            baseline: None,
+        };
+        let shrunk = super::shrink_for_texture(bitmap, 2048);
+        assert_eq!((shrunk.width, shrunk.height), (100, 50));
     }
 }

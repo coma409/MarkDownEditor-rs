@@ -939,6 +939,55 @@ fn flatten_inlines_inner(
                     links,
                 );
             }
+            Inline::Image { url, alt, .. } if md_core::image::is_data_uri(url) => {
+                // 行内出现的内嵌图片：能拿到尺寸就作为原子参与排版（按内容宽度限制）
+                let limit = cx.width;
+                let outcome = if cx.measuring {
+                    None
+                } else {
+                    Some(cx.cache.image_uri(ui.ctx(), url))
+                };
+                let atom = match outcome {
+                    Some(crate::assets::ImageOutcome::Ready(loaded)) => {
+                        let mut size = loaded.size;
+                        if size.x > limit && size.x > 0.0 {
+                            size *= limit / size.x;
+                        }
+                        Some(AtomKind::Bitmap {
+                            texture: loaded.texture.clone(),
+                            size,
+                            ascent: size.y,
+                        })
+                    }
+                    Some(crate::assets::ImageOutcome::Pending { size }) => {
+                        let mut size = size;
+                        if size.x > limit && size.x > 0.0 {
+                            size *= limit / size.x;
+                        }
+                        ui.ctx().request_repaint();
+                        Some(AtomKind::Placeholder {
+                            size,
+                            ascent: size.y,
+                        })
+                    }
+                    _ => None,
+                };
+                match atom {
+                    Some(kind) => out.push(Atom {
+                        kind,
+                        link: link.map(str::to_string),
+                    }),
+                    None => {
+                        let format = egui::TextFormat {
+                            color: cx.color(cx.theme.muted),
+                            ..base.clone()
+                        };
+                        for chunk in chunk_text(&format!("🖼 {alt}")) {
+                            push_text_atom(ui, &mut chunk.as_str(), &format, link, out, links);
+                        }
+                    }
+                }
+            }
             Inline::Image { alt, .. } => {
                 let format = egui::TextFormat {
                     color: cx.color(cx.theme.muted),
@@ -1335,6 +1384,66 @@ fn code_block_ui(ui: &mut egui::Ui, code: &str, lang: Option<&str>, cx: &mut Pre
     ui.add_space(2.0);
 }
 
+/// 内嵌 `data:` 图片（base64）的块级绘制。
+fn image_uri_ui(ui: &mut egui::Ui, url: &str, title: &str, alt: &str, cx: &mut PreviewCtx<'_>) {
+    let available = cx.content_width(ui);
+    match cx.cache.image_uri(ui.ctx(), url) {
+        crate::assets::ImageOutcome::Ready(loaded) => {
+            let mut size = loaded.size;
+            if size.x > available && size.x > 0.0 {
+                size *= available / size.x;
+            }
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().image(
+                loaded.texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            if !title.is_empty() {
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(cx.theme.body_px * 0.8)
+                        .color(cx.color(cx.theme.muted)),
+                );
+            }
+        }
+        crate::assets::ImageOutcome::Pending { size } => {
+            // 占位框尺寸来自图片头，是真图落地后的尺寸，所以换图时不会跳动
+            let mut size = size;
+            if size.x > available && size.x > 0.0 {
+                size *= available / size.x;
+            }
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(0xf0));
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(0xd0)),
+                egui::StrokeKind::Inside,
+            );
+            if !alt.is_empty() {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    alt,
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_gray(0x88),
+                );
+            }
+            ui.ctx().request_repaint();
+        }
+        crate::assets::ImageOutcome::Failed(err) => {
+            ui.label(
+                egui::RichText::new(format!("🖼 内嵌图片解码失败：{err}"))
+                    .color(cx.color(cx.theme.error))
+                    .size(cx.theme.body_px * 0.9),
+            );
+        }
+    }
+}
+
 fn image_block_ui(ui: &mut egui::Ui, url: &str, title: &str, alt: &str, cx: &mut PreviewCtx<'_>) {
     let is_remote = url.starts_with("http://") || url.starts_with("https://");
     if is_remote {
@@ -1352,6 +1461,10 @@ fn image_block_ui(ui: &mut egui::Ui, url: &str, title: &str, alt: &str, cx: &mut
             );
             ui.hyperlink_to("打开链接", url);
         });
+        return;
+    }
+    if md_core::image::is_data_uri(url) {
+        image_uri_ui(ui, url, title, alt, cx);
         return;
     }
     let path = resolve_path(cx.base_dir.as_deref(), url);

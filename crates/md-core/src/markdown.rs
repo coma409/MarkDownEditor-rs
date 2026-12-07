@@ -77,6 +77,11 @@ fn block_of<'a>(node: &'a AstNode<'a>) -> Option<Block> {
     match value {
         NodeValue::Paragraph => {
             let inlines = inlines_of(node);
+            // 整段只有一张图（`![](…)` 单独成行是最常见的写法，内嵌 base64 图片尤其如此）：
+            // 提升为块级图片，让它按内容宽度缩放、并参与块级高度估算。
+            if let Some((url, title, alt)) = only_image(&inlines) {
+                return Some(Block::Image { url, title, alt });
+            }
             // `$$ … $$` 单独成段时按块级公式处理
             if let [Inline::Math { tex, .. }] = inlines.as_slice() {
                 return Some(Block::Math {
@@ -247,6 +252,25 @@ fn merge_text(inlines: &mut Vec<Inline>) {
     *inlines = merged;
 }
 
+/// 段落里"只有一张图"时取出它（空白/软换行忽略）。
+fn only_image(inlines: &[Inline]) -> Option<(String, String, String)> {
+    let mut found: Option<(String, String, String)> = None;
+    for inline in inlines {
+        match inline {
+            Inline::Image { url, title, alt } => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((url.clone(), title.clone(), alt.clone()));
+            }
+            Inline::Text(text) if text.trim().is_empty() => {}
+            Inline::SoftBreak | Inline::HardBreak => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +359,20 @@ mod tests {
             }
             other => panic!("期望段落，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn promotes_lone_image_paragraph_to_block() {
+        let blocks = parse("![](data:image/png;base64,QUJD)");
+        match &blocks[0] {
+            Block::Image { url, .. } => assert!(url.starts_with("data:image/png;base64,")),
+            other => panic!("应提升为块级图片，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keeps_image_with_text_as_paragraph() {
+        let blocks = parse("前 ![](a.png) 后");
+        assert!(matches!(blocks[0], Block::Paragraph { .. }), "带文字时不应提升");
     }
 }

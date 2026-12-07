@@ -15,6 +15,7 @@ pub mod bitmap;
 pub mod diagram;
 pub mod doc;
 pub mod highlight;
+pub mod image;
 pub mod html;
 pub mod markdown;
 pub mod mathimg;
