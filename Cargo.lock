@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "md-app"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "eframe",
  "image",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "md-cli"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "image",
  "md-core",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "md-core"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "comrak",

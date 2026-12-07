@@ -450,6 +450,12 @@ impl MdApp {
                         ui.close();
                     }
                 });
+                ui.menu_button("帮助", |ui| {
+                    ui.label(format!("Rust Markdown 编辑器 v{}", env!("CARGO_PKG_VERSION")));
+                    ui.separator();
+                    ui.label(egui::RichText::new("纯 Rust：egui + comrak + katex-rs + mermaid-svg + plantuml-core").small());
+                    ui.label(egui::RichText::new("导出 HTML 自包含；PlantUML 不需要 Java").small());
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let hint = if self.autorender {
                         "自动渲染：开"
