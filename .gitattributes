@@ -1,0 +1,7 @@
+# GitHub Linguist 提示（语言统计用）
+# 锁文件是生成的，不算代码
+Cargo.lock        linguist-generated
+# 文档不算代码
+*.md              linguist-documentation
+# 样例素材不算项目代码
+assets/**         linguist-vendored

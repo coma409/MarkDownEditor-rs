@@ -1,5 +1,9 @@
 # Rust Markdown 编辑器
 
+[![release](https://img.shields.io/github/v/release/coma409/MarkDownEditor-rs?label=release)](https://github.com/coma409/MarkDownEditor-rs/releases/latest)
+[![license](https://img.shields.io/github/license/coma409/MarkDownEditor-rs)](LICENSE)
+![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
+
 一个左右分栏的 Markdown 编辑器：左边写源码，右边**原生实时预览**，可导出**自包含 HTML**。
 
 全程只有 Rust：没有 WebView、没有 JavaScript、没有 Node、没有 Java。窗口、排版、
