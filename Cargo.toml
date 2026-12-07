@@ -30,7 +30,6 @@ resvg = { version = "0.50", default-features = false, features = [
     "system-fonts",
     "raster-images",
 ] }
-tiny-skia = "0.12"
 # 图片解码
 image = { version = "0.25", default-features = false, features = [
     "png",

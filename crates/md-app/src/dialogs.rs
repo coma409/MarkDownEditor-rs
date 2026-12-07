@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn empty_query_clears_results() {
-        let mut state = state_with("abc", "");
+        let state = state_with("abc", "");
         assert!(state.matches.is_empty());
         assert!(state.rows.is_empty());
         assert!(state.current_char_range("abc").is_none());

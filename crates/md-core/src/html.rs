@@ -4,11 +4,11 @@
 //! 系统里有 KaTeX 字体；这里改成公式直接内联 SVG、代码直接内联着色、图表内联 SVG，
 //! 并把 KaTeX 字体以 `@font-face` + base64 嵌入，产出的 HTML **完全自包含**。
 
-use crate::ast::{Align, Block, Cell, Inline, ListItem, code_lang, inlines_text};
+use crate::ast::{Align, Block, Cell, Inline, ListItem, code_lang};
 use crate::diagram::{self, DiagramKind};
 use crate::highlight::{self, escape_html};
 use crate::mathimg;
-use crate::theme::{Rgb, Theme};
+use crate::theme::Theme;
 
 /// 导出参数。
 #[derive(Clone, Debug)]
@@ -380,17 +380,6 @@ pub fn render_markdown(markdown: &str, title: &str) -> String {
         },
     )
 }
-
-/// 纯文本插图用的行内文本（供渲染器复用）。
-pub fn inline_plain_text(inlines: &[Inline]) -> String {
-    inlines_text(inlines)
-}
-
-/// RGB → CSS 颜色（供外部拼样式）。
-pub fn css_color(color: Rgb) -> String {
-    color.css()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

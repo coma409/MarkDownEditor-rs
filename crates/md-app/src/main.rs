@@ -11,6 +11,7 @@ mod dialogs;
 mod editor;
 mod fonts;
 mod preview;
+mod selftest;
 
 fn main() -> eframe::Result<()> {
     // release 版没有控制台（windows_subsystem = "windows"），panic 会无声无息；

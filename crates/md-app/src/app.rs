@@ -228,136 +228,22 @@ impl MdApp {
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         });
 
-        // 命令行给了文件就直接打开，否则开一个空白标签
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        let mut shot = None;
-        let mut profile = None;
-        let mut scroll_to: Option<f32> = None;
-        let mut find_query: Option<String> = None;
-        let mut find_hit: Option<usize> = None;
-        let mut show_replace_panel = false;
-        let mut sim_edit: Option<u32> = None;
-        let mut sim_scroll_editor: Option<f32> = None;
-        let mut sim_user_editor: Option<usize> = None;
-    let mut close_find_at: Option<u32> = None;
-    let mut new_doc_at_start = false;
-        let mut sim_user_preview: Option<usize> = None;
-        let mut trace_path: Option<PathBuf> = None;
-        let mut cli_files: Vec<PathBuf> = Vec::new();
-        let mut index = 0;
-        while index < argv.len() {
-            if argv[index] == "--scroll" {
-                scroll_to = argv.get(index + 1).and_then(|value| value.parse::<f32>().ok());
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--sim-user-editor" {
-                // 自检：等价于"用户把编辑区滚到第 N 行"，观察预览是否按行跟随
-                sim_user_editor = argv.get(index + 1).and_then(|v| v.parse::<usize>().ok());
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--sim-user-preview" {
-                // 自检：等价于"用户把预览滚到第 N 行"，观察编辑区是否按行跟随
-                sim_user_preview = argv.get(index + 1).and_then(|v| v.parse::<usize>().ok());
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--sim-scroll-editor" {
-                // 自检：让编辑区直接滚到指定像素，观察预览是否按行跟随
-                let value = argv.get(index + 1).and_then(|v| v.parse::<f32>().ok());
-                sim_scroll_editor = value;
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--sim-edit" {
-                // 可选参数：在第几帧动手（缺省 20）
-                let frames = argv
-                    .get(index + 1)
-                    .and_then(|value| value.parse::<u32>().ok());
-                sim_edit = Some(frames.unwrap_or(20));
-                index += if frames.is_some() { 2 } else { 1 };
-                continue;
-            }
-            if argv[index] == "--trace-scroll" {
-                trace_path = argv.get(index + 1).map(PathBuf::from);
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--find" {
-                find_query = argv.get(index + 1).cloned();
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--find-replace" {
-                // 自检：查找面板以"替换"形态打开
-                show_replace_panel = true;
-                index += 1;
-                continue;
-            }
-            if argv[index] == "--new-doc" {
-                // 自检：启动即执行一次"新建"（验证空状态下 Ctrl+N 的命名与行为）
-                new_doc_at_start = true;
-                index += 1;
-                continue;
-            }
-            if argv[index] == "--find-close-at" {
-                // 自检：到第 N 帧自动关闭查找面板
-                close_find_at = argv.get(index + 1).and_then(|v| v.parse::<u32>().ok());
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--find-hit" {
-                find_hit = argv
-                    .get(index + 1)
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .map(|n| n.saturating_sub(1));
-                index += 2;
-                continue;
-            }
-            if argv[index] == "--profile" {
-                let frames = argv
-                    .get(index + 1)
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .unwrap_or(30);
-                let log = argv
-                    .get(index + 2)
-                    .filter(|value| !value.starts_with("--"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| std::env::temp_dir().join("md-app-profile.csv"));
-                let consumed = if argv.get(index + 2).is_some_and(|v| !v.starts_with("--")) {
-                    3
-                } else {
-                    2
-                };
-                profile = Some(Profile {
-                    frames,
-                    log,
-                    samples: Vec::new(),
-                    panes: Vec::new(),
-                    editor: Vec::new(),
-                    preview: Vec::new(),
-                });
-                index += consumed;
-                continue;
-            }
-            if argv[index] == "--screenshot" {
-                if let Some(path) = argv.get(index + 1) {
-                    shot = Some(ShotRequest {
-                        path: PathBuf::from(path),
-                        frame: 0,
-                        sent: false,
-                    });
-                }
-                index += 2;
-                continue;
-            }
-            let path = PathBuf::from(&argv[index]);
-            if path.is_file() {
-                cli_files.push(path);
-            }
-            index += 1;
-        }
+        // 命令行 / 自检开关（解析逻辑在 `selftest.rs`）
+        let options = crate::selftest::parse(std::env::args().skip(1).collect());
+        let shot = options.shot.clone().map(|path| ShotRequest {
+            path,
+            frame: 0,
+            sent: false,
+        });
+        let profile = options.profile.as_ref().map(|(frames, log)| Profile {
+            frames: *frames,
+            log: log.clone(),
+            samples: Vec::new(),
+            panes: Vec::new(),
+            editor: Vec::new(),
+            preview: Vec::new(),
+        });
+        let scroll_to = options.scroll_to;
 
         let mut app = Self {
             tabs: Vec::new(),
@@ -401,31 +287,21 @@ impl MdApp {
 
         // 启动时不预建空白标签：没有文件参数就停在"欢迎/空状态"，
         // 由用户自己新建（Ctrl+N）或打开（Ctrl+O）。新建默认名也从 "Tab 1" 开始。
-        for path in cli_files {
-            app.open_path(&path);
+        for path in &options.files {
+            app.open_path(path);
         }
-        if new_doc_at_start {
+        if options.new_doc {
             app.new_untitled();
         }
-        if let Some(frames) = sim_edit {
-            app.sim_edit_in = Some(frames);
-        }
-        if let Some(px) = sim_scroll_editor {
-            app.sim_scroll_editor = Some(px);
-        }
-        if let Some(line) = sim_user_editor {
-            app.sim_user_editor = Some(line);
-        }
-        if let Some(line) = sim_user_preview {
-            app.sim_user_preview = Some(line);
-        }
-        if let Some(at) = close_find_at {
-            app.close_find_at = Some(at);
-        }
-        if show_replace_panel {
+        app.sim_edit_in = options.sim_edit;
+        app.sim_scroll_editor = options.sim_scroll_editor;
+        app.sim_user_editor = options.sim_user_editor;
+        app.sim_user_preview = options.sim_user_preview;
+        app.close_find_at = options.close_find_at;
+        if options.show_replace {
             app.show_replace = true;
         }
-        if let Some(path) = trace_path {
+        if let Some(path) = options.trace_path.clone() {
             app.trace = std::fs::File::create(path).ok();
             use std::io::Write;
             if let Some(file) = app.trace.as_mut() {
@@ -435,12 +311,11 @@ impl MdApp {
             }
         }
         // 自检：直接跑一次查找并跳到指定命中（验证"双击结果跳转"的滚动）
-        if let Some(query) = find_query {
+        if let Some(query) = options.find_query.clone() {
             app.show_find = true;
             app.find.query = query;
             app.find.stale = true;
-            let hit = find_hit.unwrap_or(0);
-            app.find_pending_jump = Some(hit);
+            app.find_pending_jump = Some(options.find_hit.unwrap_or(0));
         }
         app
     }
