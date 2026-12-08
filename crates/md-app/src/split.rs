@@ -1,8 +1,18 @@
 //! 左右分栏的宽度策略：**默认 1:1，窗口缩放时按比例跟随**。
 //!
-//! 参考 VNote（Qt `QSplitter` 的 `setStretchFactor`）：两侧共享一个“比例”，
-//! 窗口变宽变窄时按比例分配，而不是各自保持像素宽度。用户拖动分隔条后，
-//! 新的比例就是用户的意愿，之后缩放窗口仍按那个比例走。
+//! 对齐 VNote 的实际做法（2026-12-08 查阅其 master 源码）：
+//!
+//! * **1:1 的默认值**来自 `WidgetUtils::distributeWidgetsOfSplitter()`
+//!   （`src/gui/utils/widgetutils.cpp`）——它把总宽除以面板数逐个 `setSizes()`，
+//!   即“显式设成等宽”。VNote 并没有给分隔器设 stretch factor。
+//! * **缩放窗口时保持比例**来自 Qt `QSplitter` 的默认行为：未设置 stretch factor 时，
+//!   `QSplitterPrivate::doResize()`（qtbase `src/widgets/widgets/qsplitter.cpp:493-500`）
+//!   把**当前像素宽度当作 stretch 权重**，于是空间按现有比例分配。
+//! * VNote 还会在编辑/阅读模式切换时保存并 `setSizes(m_splitter->sizes())` 还原，
+//!   `setSizes` 会按比例归一化，所以用户的比例能跨模式保留。
+//!
+//! 我们没有 QSplitter，于是把“比例”本身当成唯一状态：效果等价于 Qt 的
+//! “权重=当前宽度”，但不必每帧读像素宽度（也就不会因为 egui 的夹取而漂移）。
 //!
 //! egui 的 `Panel` 会把宽度持久化在 `PanelState` 里（像素值），窗口变大时它不会自己按比例走，
 //! 所以这里每帧算一次目标宽度再写回去。
