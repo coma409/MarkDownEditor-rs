@@ -5,8 +5,9 @@
 //! 新的比例就是用户的意愿，之后缩放窗口仍按那个比例走。
 //!
 //! egui 的 `Panel` 会把宽度持久化在 `PanelState` 里（像素值），窗口变大时它不会自己按比例走，
-//! 所以这里每帧算一次目标宽度再写回去；同时通过“上一帧写入值 vs 本帧读到的持久值”判断
-//! 用户是否动过分隔条。
+//! 所以这里每帧算一次目标宽度再写回去。
+//!
+//! **比例只在用户拖拽分隔条时更新**：窗口的四边/四角怎么拖都只是"同一个比例换了个总宽度"。
 
 /// 单侧最小宽度（与面板的 `min_size` 保持一致）
 pub const MIN_PANE: f32 = 240.0;
@@ -14,9 +15,6 @@ pub const MIN_PANE: f32 = 240.0;
 /// 允许的最小/最大比例，避免一侧被挤没
 const MIN_RATIO: f32 = 0.15;
 const MAX_RATIO: f32 = 0.85;
-
-/// 认为“用户改过宽度”的最小像素差（小于它的抖动是取整误差）
-const EPSILON: f32 = 0.5;
 
 /// 左右分栏比例状态。
 #[derive(Clone, Debug)]
@@ -60,23 +58,20 @@ impl SplitRatio {
         self.applied = Some(width);
     }
 
-    /// 根据本帧从 `PanelState` 读到的宽度，判断用户是否手动调过分隔条。
+    /// 用户拖过分隔条后，采纳他定下的比例。
     ///
-    /// * `persisted` —— 本帧从面板状态读到的宽度（首帧为 `None`）
-    /// * `total_width` —— 可用总宽度
+    /// **只有拖拽分隔条才允许改变比例**：拖动窗口的四边或四角一律不算
+    /// （窗口缩放时宽度按比例重算，本身就不该产生新比例）。
     ///
-    /// 只有“读到的宽度与本程序上一帧写入的宽度不一致”才说明是外部行为改的
-    /// （拖动分隔条、或无障碍接口调整）。窗口缩放导致的差异不会走到这里，
-    /// 因为缩放时我们写入的值本身就是按新宽度算出来的。
-    pub fn observe(&mut self, persisted: Option<f32>, total_width: f32) {
-        let (Some(persisted), Some(applied)) = (persisted, self.applied) else {
-            return;
-        };
-        if total_width <= 0.0 || (persisted - applied).abs() < EPSILON {
+    /// 早期版本靠"本帧读到的宽度 ≠ 上一帧写入的宽度"来推断用户操作，那会误判：
+    /// 窗口窄于两侧最小宽度之和时，egui 会把面板宽度夹到窗口宽度，
+    /// 于是"读到的宽度"和"写入的宽度"必然不等——窗口被拖窄一次，比例就永久跑偏。
+    /// 现在改由调用方用分隔条的拖拽响应（`dragged()/drag_stopped()`）显式触发。
+    pub fn adopt_user_width(&mut self, width: f32, total_width: f32) {
+        if total_width <= 0.0 || width <= 0.0 {
             return;
         }
-        let ratio = (persisted / total_width).clamp(MIN_RATIO, MAX_RATIO);
-        // 侧栏被拖到极限（贴住最小宽度）时不把它当成比例，否则窗口一大就回不去了
+        let ratio = (width / total_width).clamp(MIN_RATIO, MAX_RATIO);
         if (ratio - self.ratio).abs() < 0.002 {
             return;
         }
@@ -120,7 +115,7 @@ mod tests {
         let mut split = SplitRatio::default();
         split.mark_applied(720.0);
         // 用户把分隔条拖到 900（总宽 1440）
-        split.observe(Some(900.0), 1440.0);
+        split.adopt_user_width(900.0, 1440.0);
         assert!((split.ratio() - 0.625).abs() < 0.001);
         assert!(split.user_adjusted());
         // 之后窗口变大，仍按 0.625 分配
@@ -128,26 +123,17 @@ mod tests {
     }
 
     #[test]
-    fn ignores_rounding_noise() {
+    fn ignores_tiny_differences() {
         let mut split = SplitRatio::default();
-        split.mark_applied(720.0);
-        split.observe(Some(720.3), 1440.0);
+        split.adopt_user_width(720.3, 1440.0);
         assert!((split.ratio() - 0.5).abs() < f32::EPSILON);
         assert!(!split.user_adjusted());
     }
 
     #[test]
-    fn first_frame_without_state_is_ignored() {
-        let mut split = SplitRatio::default();
-        split.observe(None, 1440.0);
-        assert!((split.ratio() - 0.5).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn clamps_extreme_drag() {
         let mut split = SplitRatio::default();
-        split.mark_applied(720.0);
-        split.observe(Some(1439.0), 1440.0); // 拖到底
+        split.adopt_user_width(1439.0, 1440.0); // 拖到底
         assert!(split.ratio() <= MAX_RATIO + 1e-6);
         assert!(split.width_for(1440.0) <= 1440.0 - MIN_PANE + 0.01);
     }
@@ -155,12 +141,43 @@ mod tests {
     #[test]
     fn reset_returns_to_half() {
         let mut split = SplitRatio::default();
-        split.mark_applied(720.0);
-        split.observe(Some(300.0), 1440.0);
+        split.adopt_user_width(300.0, 1440.0);
         assert!(split.user_adjusted());
         split.reset();
         assert!((split.ratio() - 0.5).abs() < f32::EPSILON);
         assert!(!split.user_adjusted());
         assert!(split.applied.is_none());
+    }
+
+    /// 回归：窗口被拖得比"两侧最小宽度之和"还窄时，egui 会夹住面板宽度。
+    /// 这属于窗口缩放，不能当成用户改了比例——否则窗口拖窄一次，1:1 就永久变成 85:15。
+    #[test]
+    fn narrow_window_does_not_change_ratio() {
+        let mut split = SplitRatio::default();
+        // 模拟：窗口 1440 → 写入 720 → 用户把窗口拖窄到 200（宽度被 egui 夹到 200）
+        for total in [1200.0, 800.0, 470.0, 300.0, 200.0] {
+            let width = split.width_for(total);
+            split.mark_applied(width);
+            // 调用方只会在"分隔条被拖拽"时才调用 adopt，这里不调用即代表纯窗口缩放
+            assert!((split.ratio() - 0.5).abs() < f32::EPSILON, "窗口宽度 {total} 时比例被改了");
+        }
+        // 再放大回去，仍然是 1:1
+        assert!((split.width_for(1920.0) - 960.0).abs() < 0.01);
+    }
+
+    /// 回归：拖动窗口边缘/角（等价于 repeatedly 用新宽度算宽度）不应改动用户比例
+    #[test]
+    fn window_resize_keeps_user_ratio() {
+        let mut split = SplitRatio::default();
+        split.adopt_user_width(1000.0, 1440.0); // 用户拖到 69.4%
+        let user = split.ratio();
+        for total in [800.0, 1600.0, 2560.0, 640.0, 1440.0] {
+            let width = split.width_for(total);
+            split.mark_applied(width);
+            assert!((split.ratio() - user).abs() < f32::EPSILON, "窗口 {total} 时用户比例被改");
+            // 分栏宽度始终按用户比例分配（窄窗受最小宽度夹紧）
+            let expected = (total * user).clamp(MIN_PANE, (total - MIN_PANE).max(MIN_PANE));
+            assert!((width - expected).abs() < 0.01);
+        }
     }
 }

@@ -148,10 +148,13 @@ pub fn prev_match(matches: &[Match], from: usize) -> Option<usize> {
 /// 替换第 `index` 处匹配。
 pub fn replace_at(text: &str, matches: &[Match], index: usize, replacement: &str) -> Option<String> {
     let m = matches.get(index)?;
+    // 偏移可能来自改动前的文本，先贴到字符边界再切（见 floor_char_boundary）
+    let start = floor_char_boundary(text, m.start);
+    let end = floor_char_boundary(text, m.end).max(start);
     let mut out = String::with_capacity(text.len() + replacement.len());
-    out.push_str(&text[..m.start]);
+    out.push_str(&text[..start]);
     out.push_str(replacement);
-    out.push_str(&text[m.end..]);
+    out.push_str(&text[end..]);
     Some(out)
 }
 
@@ -179,12 +182,26 @@ pub fn replace_all_with(
     Ok(regex.replace_all(text, replacement).into_owned())
 }
 
+/// 把字节偏移向下取到字符边界。
+///
+/// 查找结果里的偏移是在**某一时刻的文本**上算出来的；用户随后编辑正文，
+/// 这些偏移就可能落在多字节字符（中文、emoji）中间，直接拿去切片会 panic。
+/// 这里统一向下对齐到边界，宁可选区差一个字符，也不能让程序崩掉。
+pub fn floor_char_boundary(text: &str, byte: usize) -> usize {
+    if byte >= text.len() {
+        return text.len();
+    }
+    let mut at = byte;
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 /// 把字节偏移换算成字符偏移（egui 的 TextEdit 用字符下标）。
 pub fn byte_to_char(text: &str, byte: usize) -> usize {
-    if byte >= text.len() {
-        return text.chars().count();
-    }
-    text[..byte].chars().count()
+    let at = floor_char_boundary(text, byte);
+    text[..at].chars().count()
 }
 
 /// 把字符偏移换算成字节偏移。
@@ -236,6 +253,27 @@ mod tests {
         let text = "中文abc";
         assert_eq!(char_to_byte(text, 2), 6);
         assert_eq!(byte_to_char(text, 6), 2);
+    }
+
+    #[test]
+    fn stale_offsets_in_cjk_text_do_not_panic() {
+        // 模拟：匹配是在 "中文（括号）" 上算的，之后文本被改动，偏移落到多字节字符中间
+        let text = "中文（括号）";
+        let stale = 7; // 落在 '（' 的 3 字节里
+        assert!(!text.is_char_boundary(stale));
+        let ch = byte_to_char(text, stale);
+        assert_eq!(ch, 2, "应向下对齐到 '（' 之前");
+        // 替换也不能崩
+        let matches = [Match { start: stale, end: stale + 1 }];
+        assert!(replace_at(text, &matches, 0, "X").is_some());
+    }
+
+    #[test]
+    fn char_byte_roundtrip_matches_for_ascii() {
+        let text = "hello world";
+        for ch in 0..text.chars().count() {
+            assert_eq!(byte_to_char(text, char_to_byte(text, ch)), ch);
+        }
     }
 
     #[test]

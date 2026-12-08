@@ -680,18 +680,13 @@ impl MdApp {
         // 左右分栏：默认 1:1，窗口缩放时按同一比例跟随（用户拖过分隔条后按他的比例）。
         // egui 的 Panel 只持久化像素宽度、不会随窗口缩放按比例走，所以每帧算一次目标宽度写回去。
         let total_width = ui.available_width();
+        let area_left = ui.available_rect_before_wrap().left();
         let (show_editor, show_preview) = self.view.shows();
         let panel_id = ui.scope_id().with("editor-panel");
         let resize_id = panel_id.with("__resize");
         let divider = ui.read_response(resize_id);
         if show_preview && divider.as_ref().is_some_and(|r| r.double_clicked()) {
             self.split.reset();
-        }
-        // 只在分栏模式下认"用户拖过分隔条"；仅源码/仅渲染时面板宽度是被我们拉满的，不能当成用户意图
-        if self.view == crate::view::ViewMode::Split {
-            let persisted = egui::containers::panel::PanelState::load(ui.ctx(), panel_id)
-                .map(|state| state.size().x);
-            self.split.observe(persisted, total_width);
         }
         self.last_total_width = total_width;
         // 仅源码模式：编辑区占满整窗（不留分隔条，也不参与分栏比例）
@@ -772,6 +767,18 @@ impl MdApp {
                     editor_metrics = (out.offset, out.max_offset);
                     tab_editor_offset = out.offset;
                 });
+                // 只在**用户拖拽分隔条**时改变比例：这里读的是本帧刚产生的响应，
+                // 用指针位置换算宽度（egui 拖动过程中不写 PanelState，读状态会读到旧值）。
+                // 窗口四边/四角怎么拖都不会走到这里，所以默认的 1:1 不会被窗口缩放改掉。
+                if show_preview && self.view == crate::view::ViewMode::Split {
+                    if let Some(resp) = ui.read_response(resize_id) {
+                        if resp.dragged() || resp.drag_stopped() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                self.split.adopt_user_width(pos.x - area_left, total_width);
+                            }
+                        }
+                    }
+                }
             }
             if edited {
                 tab.doc.dirty = true;
