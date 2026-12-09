@@ -730,6 +730,12 @@ impl MdApp {
         // 拖动中（指针按着且宽度在变）或沉降期内都冻结排版
         self.drag_freeze = self.freeze_hold > 0 || (width_changed && pointer_down);
         self.last_editor_width = split_width;
+        if self.drag_freeze {
+            // 窗口每次收到 WM_SIZE 都立刻按新尺寸重画一遍。
+            // 不请求的话，一次拖边里会有若干帧"窗口已变大、画面还按旧尺寸"，
+            // 新暴露的部分就会露出清屏色（以前是近黑，见 clear_color 的注释）。
+            ui.ctx().request_repaint();
+        }
         if let Some(mut state) = egui::containers::panel::PanelState::load(ui.ctx(), panel_id) {
             state.outer_rect = egui::Rect::from_min_size(
                 state.outer_rect.min,
@@ -1356,6 +1362,14 @@ impl MdApp {
 }
 
 impl eframe::App for MdApp {
+    /// 清屏色必须是界面底色。
+    ///
+    /// eframe 默认返回 `rgba(12,12,12,180)`（近黑）。窗口缩放时那条"刚暴露、还没画"
+    /// 的区域就会露出这个颜色——用户看到的"拖拽黑影"就是它。
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     /// 不持久化 egui 内存。
     ///
     /// eframe 默认 `true`，会把每个 `ScrollArea` 的偏移一起存到

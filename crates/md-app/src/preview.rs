@@ -250,6 +250,9 @@ pub fn show(
     live_resize: bool,
 ) -> PreviewFrame {
     ui.spacing_mut().item_spacing.y = 6.0;
+    // 先铺底色。冻结期间内容宽度是旧值，窗口新暴露的那条区域没有任何块去画它，
+    // 会露出窗口清屏色——eframe 默认是 rgba(12,12,12,180)，肉眼就是一块"黑影"。
+    ui.painter().rect_filled(ui.clip_rect(), 0.0, ui.visuals().panel_fill);
     // 拖动/缩放窗口期间：沿用上一帧的宽度与高度，不重置、不测量。
     // 否则每次宽度变化都要重算 18 462 个块（实测 8.9-16.2 ms 一拍，串起来就是"拖动卡"）。
     // 首帧（或块数变了）没有可沿用的旧布局，此时必须正常建立一次，
