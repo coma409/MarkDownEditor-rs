@@ -257,12 +257,14 @@ pub fn show(
     // 否则每次宽度变化都要重算 18 462 个块（实测 8.9-16.2 ms 一拍，串起来就是"拖动卡"）。
     // 首帧（或块数变了）没有可沿用的旧布局，此时必须正常建立一次，
     // 否则下面会拿空的 offsets 去索引（实测：启动即 panic，len is 0）
-    let resizing = live_resize && cache.revision != u64::MAX && cache.heights.len() == blocks.len();
-    let width = if resizing { cache.width } else { cx.width };
+    // 拖动/缩放期**不冻结预览宽度**：预览每帧只画可见块、测量是渐进式的，
+    // 按当前宽度走很便宜；反过来沿用旧宽度会让窗口变宽后右侧空出一大片
+    // （用户看到的"拖拽黑影/空白带"就是这个——旧版那里露出的是近黑清屏色）。
+    // 昂贵的是编辑区的整篇折行，那个由 app.rs 的 drag_freeze 负责冻结。
+    let _ = live_resize;
+    let width = cx.width;
     let width_changed = (cache.width - width).abs() > 0.5;
-    if resizing {
-        // 拖动中什么都不重算，直接按旧布局画
-    } else if width_changed && cache.revision != u64::MAX {
+    if width_changed && cache.revision != u64::MAX {
         // 宽度变了，所有块的高度都得重算
         cache.reset(blocks, cx.theme, width, revision);
     } else if cache.revision != revision {

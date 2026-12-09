@@ -176,6 +176,8 @@ struct ShotRequest {
 }
 
 pub struct MdApp {
+    /// 首帧是否已给窗口类装好浅色背景刷
+    win_bg_done: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
@@ -226,8 +228,10 @@ pub struct MdApp {
     last_editor_width: f32,
     /// 拖动/缩放中：编辑区与预览都冻结排版
     drag_freeze: bool,
-    /// 宽度变化的沉降计时（帧）：>0 时保持冻结，把连续尺寸变化合并成一次重排
-    freeze_hold: u8,
+    /// 最近一次宽度变化的时刻：据此做**按时间**的冻结窗口。
+    /// 用手感不规则的拖动时，帧间隔忽长忽短，按"帧数"冻结会提前过期，
+    /// 于是中途插进一次 480 ms 的整篇重排——画面就停住（旧版那里是黑影）。
+    last_resize_at: Option<std::time::Instant>,
     /// 自检：到第 N 帧把窗口尺寸改成指定大小（验证"缩放窗口时分栏按比例跟随"）
     resize_at: Option<(u32, [f32; 2])>,
     /// 自检：到第 N 帧把面板宽度改成指定值（模拟用户拖过分隔条）
@@ -285,6 +289,7 @@ impl MdApp {
         let scroll_to = options.scroll_to;
 
         let mut app = Self {
+            win_bg_done: false,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -305,7 +310,7 @@ impl MdApp {
             last_total_width: 0.0,
             last_editor_width: 0.0,
             drag_freeze: false,
-            freeze_hold: 0,
+            last_resize_at: None,
             resize_at: options.resize_at,
             sim_split_at: options.sim_split_at,
             status: font_note.clone(),
@@ -547,6 +552,18 @@ impl MdApp {
                 });
                 ui.menu_button("帮助", |ui| {
                     ui.label(format!("Rust Markdown 编辑器 v{}", env!("CARGO_PKG_VERSION")));
+                    // 构建时间取自 exe 自身的修改时间：用来确认"我现在跑的是不是最新构建"
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Ok(meta) = std::fs::metadata(&exe) {
+                            if let Ok(modified) = meta.modified() {
+                                let secs = modified
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                ui.label(egui::RichText::new(format!("构建：{secs}")).small());
+                            }
+                        }
+                    }
                     ui.separator();
                     ui.label(egui::RichText::new("纯 Rust：egui + comrak + katex-rs + mermaid-svg + plantuml-core").small());
                     ui.label(egui::RichText::new("导出 HTML 自包含；PlantUML 不需要 Java").small());
@@ -718,17 +735,23 @@ impl MdApp {
         // 拖动/缩放期间冻结排版：指针按着且宽度在本帧变化 → 编辑区沿用旧 galley、
         // 预览沿用旧宽度，两边都不重排。松手后（指针抬起）自动解冻，届时才真重排一次。
         // 松手后 Windows 还会补送几次 WM_SIZE（实测拖一次边缘会分 3 次到达），
-        // 若每次都重排就是 3 × 500 ms。这里给 8 帧（≈130 ms）的沉降期：
-        // 宽度再变就把计时续上，真正重排只发生一次。
+        // 一次拖边 Windows 会补送多次 WM_SIZE，若每次都重排就是 3 × 500 ms。
+        // 沉降期按**时间**算（见下面 SETTLE）：宽度再变就把计时续上，真正重排只发生一次。
         let width_changed = (split_width - self.last_editor_width).abs() > 0.5;
-        if width_changed {
-            self.freeze_hold = 8;
-        } else if self.freeze_hold > 0 {
-            self.freeze_hold -= 1;
-        }
         let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
-        // 拖动中（指针按着且宽度在变）或沉降期内都冻结排版
-        self.drag_freeze = self.freeze_hold > 0 || (width_changed && pointer_down);
+        let now = std::time::Instant::now();
+        if width_changed {
+            self.last_resize_at = Some(now);
+        }
+        // 冻结条件（按时间，不按帧）：
+        //   1) 宽度刚变过（250 ms 内）——把一串 WM_SIZE 合并成一次重排
+        //   2) 指针按着 —— 用户正在拖分隔条
+        // 拖窗口边缘时 egui 看不到指针按下（系统模态循环拿走了鼠标），所以靠 1)。
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+        self.drag_freeze = pointer_down
+            || self
+                .last_resize_at
+                .is_some_and(|t| now.duration_since(t) < SETTLE);
         self.last_editor_width = split_width;
         if self.drag_freeze {
             // 窗口每次收到 WM_SIZE 都立刻按新尺寸重画一遍。
@@ -1380,6 +1403,13 @@ impl eframe::App for MdApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.win_bg_done {
+            self.win_bg_done = true;
+            // 让 Windows 用界面底色擦除"拖动窗口时新暴露"的那条客户区。
+            // 不设的话，系统接管缩放期间那片区域是未定义的，合成后表现为纯黑（拖拽黑影）。
+            #[cfg(windows)]
+            crate::winbg::set_light_background("Rust Markdown 编辑器", (0xF0, 0xF1, 0xF2));
+        }
         let frame_start = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         // 收取后台公式渲染结果；有新结果或有在途任务就再排一帧
