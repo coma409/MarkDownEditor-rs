@@ -36,6 +36,13 @@ pub struct Tab {
     pub scroll_editor: f32,
     pub scroll_max: f32,
     pub scroll_preview: f32,
+    /// 文本版本：任何改动正文的路径（敲字、替换、全部替换、自检插入）都要 +1，
+    /// 编辑区的 galley 缓存靠它判断能否复用
+    pub text_version: u64,
+    /// 高亮版本：查找命中集合或当前命中变化时 +1
+    pub highlight_version: u64,
+    /// 每个标签自己的排版缓存（切回来直接复用，不再整篇重排）
+    pub editor_layout: crate::editor::LayoutCache,
 }
 
 impl Tab {
@@ -63,6 +70,9 @@ impl Tab {
             scroll_editor: 0.0,
             scroll_max: 0.0,
             scroll_preview: 0.0,
+            text_version: 0,
+            highlight_version: 0,
+            editor_layout: crate::editor::LayoutCache::default(),
         }
     }
 }
@@ -212,6 +222,12 @@ pub struct MdApp {
     sim_input: bool,
     /// 上一帧分栏可用总宽度（自检输出用）
     last_total_width: f32,
+    /// 上一帧编辑区面板宽度（判断宽度是否在变）
+    last_editor_width: f32,
+    /// 拖动/缩放中：编辑区与预览都冻结排版
+    drag_freeze: bool,
+    /// 宽度变化的沉降计时（帧）：>0 时保持冻结，把连续尺寸变化合并成一次重排
+    freeze_hold: u8,
     /// 自检：到第 N 帧把窗口尺寸改成指定大小（验证"缩放窗口时分栏按比例跟随"）
     resize_at: Option<(u32, [f32; 2])>,
     /// 自检：到第 N 帧把面板宽度改成指定值（模拟用户拖过分隔条）
@@ -287,6 +303,9 @@ impl MdApp {
                 _ => crate::view::ViewMode::Split,
             },
             last_total_width: 0.0,
+            last_editor_width: 0.0,
+            drag_freeze: false,
+            freeze_hold: 0,
             resize_at: options.resize_at,
             sim_split_at: options.sim_split_at,
             status: font_note.clone(),
@@ -696,6 +715,21 @@ impl MdApp {
             total_width
         };
         self.split.mark_applied(split_width);
+        // 拖动/缩放期间冻结排版：指针按着且宽度在本帧变化 → 编辑区沿用旧 galley、
+        // 预览沿用旧宽度，两边都不重排。松手后（指针抬起）自动解冻，届时才真重排一次。
+        // 松手后 Windows 还会补送几次 WM_SIZE（实测拖一次边缘会分 3 次到达），
+        // 若每次都重排就是 3 × 500 ms。这里给 8 帧（≈130 ms）的沉降期：
+        // 宽度再变就把计时续上，真正重排只发生一次。
+        let width_changed = (split_width - self.last_editor_width).abs() > 0.5;
+        if width_changed {
+            self.freeze_hold = 8;
+        } else if self.freeze_hold > 0 {
+            self.freeze_hold -= 1;
+        }
+        let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+        // 拖动中（指针按着且宽度在变）或沉降期内都冻结排版
+        self.drag_freeze = self.freeze_hold > 0 || (width_changed && pointer_down);
+        self.last_editor_width = split_width;
         if let Some(mut state) = egui::containers::panel::PanelState::load(ui.ctx(), panel_id) {
             state.outer_rect = egui::Rect::from_min_size(
                 state.outer_rect.min,
@@ -742,6 +776,14 @@ impl MdApp {
             } else {
                 Vec::new()
             };
+                    // 高亮版本：命中集合或当前命中变了就必须重排（颜色不同）
+                    let mut hv = std::collections::hash_map::DefaultHasher::new();
+                    {
+                        use std::hash::{Hash, Hasher};
+                        self.find.matches.len().hash(&mut hv);
+                        self.find.index.hash(&mut hv);
+                        tab.highlight_version = hv.finish();
+                    }
                     let out = editor::show(
                         ui,
                         &mut tab.doc.text,
@@ -750,8 +792,16 @@ impl MdApp {
                         jump_target,
                         editor_jump_line,
                         &highlights,
+                        &tab.editor_layout,
+                        tab.text_version,
+                        tab.highlight_version,
+                        self.drag_freeze,
                     );
                     edited = out.changed;
+                    if edited {
+                        // 正文变了：galley 缓存失效（下一帧必须重排）
+                        tab.text_version = tab.text_version.wrapping_add(1);
+                    }
                     tab.scroll_editor = out.offset;
                     tab.scroll_max = out.max_offset;
                     editor_top_line = out.top_line;
@@ -871,6 +921,9 @@ impl MdApp {
                 .path
                 .as_ref()
                 .and_then(|path| path.parent().map(Path::to_path_buf));
+            // 仅源码模式：不画预览、也不测量。此前这里照常跑，每帧白烧 8 ms 的测准预算
+            // （18 462 个块、连扫 139 帧），而用户根本看不到结果。
+            if show_preview {
             egui::CentralPanel::default().show(ui, |ui| {
                 // 明确给定内容宽度，避免 ScrollArea 内部 available_width 带来的歧义
                 let content_width = (ui.available_width() - 22.0).max(160.0);
@@ -889,7 +942,14 @@ impl MdApp {
                         width: content_width,
                         measuring: false,
                     };
-                    let frame = preview::show(ui, &tab.blocks, &mut cx, &mut tab.layout, tab.revision);
+                    let frame = preview::show(
+                        ui,
+                        &tab.blocks,
+                        &mut cx,
+                        &mut tab.layout,
+                        tab.revision,
+                        self.drag_freeze,
+                    );
                     anchor_delta = frame.anchor_delta;
                     preview_first_block = frame.first_block;
                 });
@@ -905,6 +965,7 @@ impl MdApp {
                     (output.content_size.y - output.inner_rect.height()).max(0.0),
                 );
             });
+            }
         }
         self.last_editor_line = editor_top_line;
         self.last_forced_editor = forced_editor;
@@ -929,8 +990,9 @@ impl MdApp {
     }
 
     /// 取编辑区当前选中的文字（没有选区或选区太大就返回 None）。
-    fn editor_selection(&self, ctx: &egui::Context, text: &str) -> Option<String> {
+    fn editor_selection(&self, ctx: &egui::Context) -> Option<String> {
         let tab = self.tabs.get(self.active.min(self.tabs.len().saturating_sub(1)))?;
+        let text = tab.doc.text.as_str();
         let id = egui::Id::unique(("editor", tab.id)).with("text");
         let state = egui::widgets::text_edit::TextEditState::load(ctx, id)?;
         let range = state.cursor.char_range()?;
@@ -1007,20 +1069,25 @@ impl MdApp {
             return;
         }
         let active = self.active.min(self.tabs.len() - 1);
-        let text = self.tabs[active].doc.text.clone();
+        // 不再 clone 整篇文本（3.57 MB × 2/帧的纯浪费）。refresh 借 &self.find 与 &self.tabs，
+        // 是不同字段，可以直接并存。
         if self.find.stale {
-            self.find.refresh(&text);
+            self.find.refresh(&self.tabs[active].doc.text);
         }
         if let Some(hit) = self.find_pending_jump.take() {
             self.find.select(hit);
-            if let Some((start, end)) = self.find.current_char_range(&text) {
+            let range = {
+                let text = self.tabs[active].doc.text.as_str();
+                self.find.current_char_range(text)
+            };
+            if let Some((start, end)) = range {
                 self.tabs[active].pending_selection = Some((start, end));
                 self.tabs[active].pending_focus_editor = true;
             }
             self.follow_find_line();
         }
         // 编辑区当前选中的文字（打开查找面板时预填，VNote 的做法）
-        let seed = self.editor_selection(&ctx, &text);
+        let seed = self.editor_selection(&ctx);
         let output = dialogs::show(
             ui,
             &mut self.find,
@@ -1048,32 +1115,47 @@ impl MdApp {
             self.tabs[self.active].pending_focus_editor = output.jump_focus_editor;
             current_range = Some(());
         }
-        let text = self.tabs[self.active].doc.text.clone();
         if current_range.is_some() {
-            if let Some((start, end)) = self.find.current_char_range(&text) {
+            let range = {
+                let text = self.tabs[self.active].doc.text.as_str();
+                self.find.current_char_range(text)
+            };
+            if let Some((start, end)) = range {
                 self.tabs[self.active].pending_selection = Some((start, end));
             }
             self.follow_find_line();
         }
         if output.replace_one {
-            if let Some((start, end)) = self.find.current_char_range(&text) {
-                let mut new_text = String::with_capacity(text.len());
-                new_text.push_str(&text[..search::char_to_byte(&text, start)]);
-                new_text.push_str(&self.find.replacement);
-                new_text.push_str(&text[search::char_to_byte(&text, end)..]);
+            // 只为"一处"构造新串：不再整篇 clone，直接拼接三段
+            let range = {
+                let text = self.tabs[self.active].doc.text.as_str();
+                self.find.current_char_range(text)
+            };
+            if let Some((start, end)) = range {
+                let replacement = self.find.replacement.clone();
                 let tab = &mut self.tabs[self.active];
+                let text = &tab.doc.text;
+                let start_byte = search::char_to_byte(text, start);
+                let end_byte = search::char_to_byte(text, end);
+                let mut new_text = String::with_capacity(text.len() + replacement.len());
+                new_text.push_str(&text[..start_byte]);
+                new_text.push_str(&replacement);
+                new_text.push_str(&text[end_byte..]);
                 tab.doc.text = new_text;
                 tab.doc.dirty = true;
                 tab.needs_parse = true;
-                let text = tab.doc.text.clone();
-                self.find.refresh(&text);
+                tab.text_version = tab.text_version.wrapping_add(1);
+                self.find.refresh(&self.tabs[self.active].doc.text);
                 self.status = "已替换 1 处".to_string();
                 if output.replace_and_find {
                     // VNote 的 replaceAndFind：替换后直接跳到下一处，方便连续替换
                     let total = self.find.matches.len();
                     if total > 0 {
-                        let text_now = self.tabs[self.active].doc.text.clone();
-                        if let Some((start, end)) = self.find.current_char_range(&text_now) {
+                        let range = {
+                            let text = self.tabs[self.active].doc.text.as_str();
+                            self.find.current_char_range(text)
+                        };
+                        if let Some((start, end)) = range {
                             self.tabs[self.active].pending_selection = Some((start, end));
                         }
                         self.follow_find_line();
@@ -1082,20 +1164,21 @@ impl MdApp {
             }
         }
         if output.replace_all {
-            match search::replace_all_with(
-                &text,
+            let replaced = search::replace_all_with(
+                &self.tabs[self.active].doc.text,
                 &self.find.query,
                 self.find.options(),
                 &self.find.replacement,
-            ) {
+            );
+            match replaced {
                 Ok(new_text) => {
                     let count = self.find.matches.len();
                     let tab = &mut self.tabs[self.active];
                     tab.doc.text = new_text;
                     tab.doc.dirty = true;
                     tab.needs_parse = true;
-                    let text = tab.doc.text.clone();
-                    self.find.refresh(&text);
+                    tab.text_version = tab.text_version.wrapping_add(1);
+                    self.find.refresh(&self.tabs[self.active].doc.text);
                     self.status = format!("已替换 {count} 处");
                 }
                 Err(err) => self.status = err,
@@ -1392,6 +1475,7 @@ impl eframe::App for MdApp {
                         at -= 1;
                     }
                     tab.doc.text.insert_str(at, "插入一个字符");
+                tab.text_version = tab.text_version.wrapping_add(1);
                     tab.doc.dirty = true;
                     tab.needs_parse = true;
                     tab.parse_due = Some(std::time::Instant::now());
@@ -1555,6 +1639,13 @@ impl MdApp {
         }
         if let Some(row) = self.find.current_row() {
             note.push_str(&format!("find_line={}\n", row));
+        }
+        // 编辑区 galley 缓存的命中/未命中次数（验证"切标签、切模式不再重排"用）
+        if let Some(tab) = self.tabs.get(self.active) {
+            let (hits, misses) = tab.editor_layout.stats();
+            note.push_str(&format!("editor_cache_hits={hits}\neditor_cache_misses={misses}\n"));
+            note.push_str(&format!("editor_cache_ready={}\n", tab.editor_layout.is_ready()));
+            note.push_str(&format!("text_version={}\n", tab.text_version));
         }
         let _ = std::fs::write(&state_path, note);
         let inner_ctx = ctx.clone();

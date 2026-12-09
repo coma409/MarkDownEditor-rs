@@ -34,6 +34,63 @@ fn plain_format(font: &egui::FontId, ui: &egui::Ui) -> egui::TextFormat {
     }
 }
 
+/// 编辑器 galley 缓存。
+///
+/// 为什么需要它：egui 的 `TextEdit` 把**整篇文本**当一个 LayoutJob 交给字体引擎折行。
+/// 3.57 MB / 4.86 万段的文件，宽度一变（拖窗口、拖分隔条、切浏览模式、切标签）就要
+/// 整篇重排一次，实测 EIT **470-530 ms/次**（`--resize-at 60=1000x900` 第 60 帧）。
+///
+/// 这里按 `(文本版本, 高亮版本, 折行宽度)` 缓存 `Arc<Galley>`：
+/// * 切标签 / 切模式回到同一宽度 → 直接命中（525 ms → 个位数）
+/// * 拖动期间宽度在变，用 `frozen_wrap` 沿用旧宽度，画面先不动（松手后再真重排一次）
+pub struct LayoutCache {
+    inner: std::rc::Rc<std::cell::RefCell<CacheInner>>,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    cached: Option<CachedGalley>,
+    hits: u64,
+    misses: u64,
+}
+
+struct CachedGalley {
+    text_version: u64,
+    highlight_version: u64,
+    wrap: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+impl Clone for LayoutCache {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::rc::Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            inner: std::rc::Rc::new(std::cell::RefCell::new(CacheInner::default())),
+        }
+    }
+}
+
+impl LayoutCache {
+    /// 缓存里是否已有可用 galley（自检用）。
+    pub fn is_ready(&self) -> bool {
+        self.inner.borrow().cached.is_some()
+    }
+
+    /// （命中次数, 未命中次数）。
+    pub fn stats(&self) -> (u64, u64) {
+        let inner = self.inner.borrow();
+        (inner.hits, inner.misses)
+    }
+
+}
+
 /// 字符范围 → 字节范围（一次线性扫描）。
 ///
 /// 命中位置是字符下标（egui 的 `CCursor` 用它），而 `LayoutJob` 要按字节切片。
@@ -93,7 +150,8 @@ fn byte_ranges(text: &str, highlights: &[Highlight]) -> Vec<(usize, usize, bool)
 /// 表现为"跳过去又被拉回来"）。
 ///
 /// `highlights` 是查找命中的高亮（参考 VNote `VTextEdit` 的 SearchConfig：命中处上底色，
-/// 当前命中用另一种颜色）。为空时不装自定义 layouter，保持默认排版路径。
+/// 当前命中用另一种颜色）。现在**总是**装自定义 layouter——它同时负责 galley 缓存
+/// （切标签/切模式不再整篇重排）与拖动期间的宽度冻结。
 pub fn show(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -102,6 +160,11 @@ pub fn show(
     jump_to_char: Option<usize>,
     jump_to_line: Option<usize>,
     highlights: &[Highlight],
+    layout: &LayoutCache,
+    text_version: u64,
+    highlight_version: u64,
+    // 拖动/缩放期间为 true：宽度变了也不重排，直接给上一份 galley
+    freeze: bool,
 ) -> EditorOutput {
     let mut area = egui::ScrollArea::vertical()
         .id_salt(id.with("scroll"))
@@ -127,15 +190,37 @@ pub fn show(
             .desired_rows(visible_rows)
             .lock_focus(true);
         let mut layouter_holder;
-        if !ranges.is_empty() {
-            let ranges = ranges.clone();
+        {
+            let ranges = std::sync::Arc::clone(&ranges);
             // egui 0.38 的 `layouter` 要求 `&mut dyn FnMut`，所以闭包得活过这个表达式
+            let inner = std::rc::Rc::clone(&layout.inner);
             layouter_holder =
                 move |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
                     let text = buffer.as_str();
                     let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let effective_wrap = wrap_width;
+                    // 命中判断单独作用域：`borrow()` 的守卫若跨到 `borrow_mut()` 会直接 panic
+                    // （实测踩过：RefCell already borrowed，程序启动即崩）
+                    let hit = {
+                        let guard = inner.borrow();
+                        match guard.cached.as_ref() {
+                            Some(cached)
+                                // freeze 时忽略宽度差异：拖动中沿用旧 galley，松手后再真重排
+                                if cached.text_version == text_version
+                                    && cached.highlight_version == highlight_version
+                                    && (freeze || (cached.wrap - effective_wrap).abs() < 0.5) =>
+                            {
+                                Some(cached.galley.clone())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(galley) = hit {
+                        inner.borrow_mut().hits += 1;
+                        return galley;
+                    }
                     let mut job = egui::text::LayoutJob::default();
-                    job.wrap.max_width = wrap_width;
+                    job.wrap.max_width = effective_wrap;
                     let mut cursor = 0usize;
                     for &(start, end, current) in ranges.iter() {
                         let start = start.max(cursor).min(text.len());
@@ -158,7 +243,18 @@ pub fn show(
                     if cursor < text.len() {
                         job.append(&text[cursor..], 0.0, plain_format(&font, ui));
                     }
-                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    {
+                        let mut guard = inner.borrow_mut();
+                        guard.cached = Some(CachedGalley {
+                            text_version,
+                            highlight_version,
+                            wrap: effective_wrap,
+                            galley: galley.clone(),
+                        });
+                        guard.misses += 1;
+                    }
+                    galley
                 };
             edit = edit.layouter(&mut layouter_holder);
         }

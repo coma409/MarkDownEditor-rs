@@ -247,11 +247,19 @@ pub fn show(
     cx: &mut PreviewCtx<'_>,
     cache: &mut LayoutCache,
     revision: u64,
+    live_resize: bool,
 ) -> PreviewFrame {
     ui.spacing_mut().item_spacing.y = 6.0;
-    let width = cx.width;
+    // 拖动/缩放窗口期间：沿用上一帧的宽度与高度，不重置、不测量。
+    // 否则每次宽度变化都要重算 18 462 个块（实测 8.9-16.2 ms 一拍，串起来就是"拖动卡"）。
+    // 首帧（或块数变了）没有可沿用的旧布局，此时必须正常建立一次，
+    // 否则下面会拿空的 offsets 去索引（实测：启动即 panic，len is 0）
+    let resizing = live_resize && cache.revision != u64::MAX && cache.heights.len() == blocks.len();
+    let width = if resizing { cache.width } else { cx.width };
     let width_changed = (cache.width - width).abs() > 0.5;
-    if width_changed && cache.revision != u64::MAX {
+    if resizing {
+        // 拖动中什么都不重算，直接按旧布局画
+    } else if width_changed && cache.revision != u64::MAX {
         // 宽度变了，所有块的高度都得重算
         cache.reset(blocks, cx.theme, width, revision);
     } else if cache.revision != revision {
@@ -1333,7 +1341,8 @@ fn diagram_ui(ui: &mut egui::Ui, kind: DiagramKind, source: &str, cx: &mut Previ
 
 fn code_block_ui(ui: &mut egui::Ui, code: &str, lang: Option<&str>, cx: &mut PreviewCtx<'_>) {
     let size = cx.theme.code_px;
-    let lines = highlight::highlight(code, lang);
+    // 高亮结果按 (内容, 语言) 缓存：否则每个代码块每帧都要重跑 syntect
+    let lines = cx.cache.code_spans(code, lang);
     let mut job = egui::text::LayoutJob::default();
     // 按预览宽度折行：预览区通常较窄，硬折行比横向滚动更实用，也避免被裁掉
     job.wrap = egui::text::TextWrapping {
@@ -1341,8 +1350,8 @@ fn code_block_ui(ui: &mut egui::Ui, code: &str, lang: Option<&str>, cx: &mut Pre
         break_anywhere: true,
         ..Default::default()
     };
-    for line in &lines {
-        for span in line {
+    for line in lines.iter() {
+        for span in line.iter() {
             job.append(
                 &span.text,
                 0.0,

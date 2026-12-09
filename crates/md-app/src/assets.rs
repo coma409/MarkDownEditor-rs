@@ -25,6 +25,7 @@ use md_core::{Bitmap, DiagramKind};
 const MATH_CAP: usize = 320;
 const DIAGRAM_CAP: usize = 48;
 const IMAGE_CAP: usize = 64;
+const CODE_CAP: usize = 64;
 
 /// 已上传的一张纹理。
 #[derive(Clone)]
@@ -167,6 +168,9 @@ pub struct AssetCache {
     math: HashMap<u64, Entry>,
     diagrams: HashMap<u64, Entry>,
     images: HashMap<u64, Entry>,
+    /// 代码高亮结果（syntect 每帧重跑很贵：KATEX 文件 33 个代码块同屏，预览 1.36 ms 是 EIT 的 3 倍）
+    code: HashMap<u64, std::sync::Arc<Vec<Vec<md_core::highlight::Span>>>>,
+    code_order: VecDeque<u64>,
     /// 插入顺序，供淘汰使用
     math_order: VecDeque<u64>,
     diagram_order: VecDeque<u64>,
@@ -463,6 +467,26 @@ impl AssetCache {
     ///
     /// 尺寸来自图片头（只解 base64 + 读 IHDR，很快），所以占位是精确的；完整解码在
     /// 工作线程做——一张 base64 图片完整解码要几十毫秒，放 UI 线程会让滚动一顿一顿。
+    /// 取代码块的高亮结果（按内容 + 语言缓存）。
+    ///
+    /// 以前每帧都对每个代码块重跑一遍 syntect（`HighlightLines` 每次新建），
+    /// 一屏 33 个代码块就是 1 ms 量级的白烧。
+    pub fn code_spans(
+        &mut self,
+        code: &str,
+        lang: Option<&str>,
+    ) -> std::sync::Arc<Vec<Vec<md_core::highlight::Span>>> {
+        let cache_key = key(&[code, lang.unwrap_or("")]);
+        if let Some(spans) = self.code.get(&cache_key) {
+            return std::sync::Arc::clone(spans);
+        }
+        let spans = std::sync::Arc::new(md_core::highlight::highlight(code, lang));
+        self.code.insert(cache_key, std::sync::Arc::clone(&spans));
+        self.code_order.push_back(cache_key);
+        trim(&mut self.code, &mut self.code_order, CODE_CAP);
+        spans
+    }
+
     pub fn image_uri(&mut self, ctx: &egui::Context, uri: &str) -> ImageOutcome {
         // 长 base64 串每帧做哈希太贵：用"长度 + 头/中/尾各 128 字节"做指纹
         let cache_key = fingerprint(uri);
