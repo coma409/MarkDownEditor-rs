@@ -51,6 +51,15 @@ rfd = "0.18"
 
 md-core = { path = "crates/md-core" }
 
+# 本地 fork：上游 `katex-native 0.1.1` 把 `katex-rs` 锁在 0.3、`resvg` 锁在 0.45，
+# 导致 ① 用不上 katex-rs 0.4（它补了 \reflectbox / \mapsfrom 等命令）、
+# ② 项目里同时编进两份 usvg（0.45 + 0.51）。fork 里已升到 katex-rs 0.4 / resvg 0.51。
+#
+# 需要与仓库同级签出 fork：`git clone https://github.com/coma409/katex-native ../katex-native`
+# 没有 fork 时把这一节删掉即可回到 crates.io 版本（会退化成 katex-rs 0.3）。
+[patch.crates-io]
+katex-native = { path = "../katex-native" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

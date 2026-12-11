@@ -122,14 +122,46 @@ PlantUML 方言（`plantuml` 围栏 + `@startchart`）请直接照上游文档�
 
 需要 Rust 工具链（`x86_64-pc-windows-gnu` 亦可，不需要 Visual Studio）。
 
+> **公式引擎用本仓库的 fork**：`Cargo.toml` 里有一段 `[patch.crates-io]` 指向
+> `../katex-native`（见下节「公式引擎的依赖修整」）。签出时把它和本仓库放在同一级目录：
+>
+> ```powershell
+> git clone https://github.com/coma409/katex-native ../katex-native
+> ```
+>
+> 不想用 fork 就把 `[patch.crates-io]` 那三行删掉，会退回 crates.io 的 `katex-native 0.1.1`
+> （代价：`katex-rs` 退回 0.3、`\reflectbox`/`\mapsfrom` 不可用、多编一份 `usvg 0.45`）。
+
 ```powershell
 cargo build --release                      # 产出 target\release\md-app.exe
 cargo run -p md-app -- 笔记.md              # 直接打开一个文件
 cargo run -p md-app                        # 空状态启动
-cargo test --workspace                     # 86 项测试
+cargo test --workspace                     # 156 项测试
 ```
 
 `md-app.exe` 约 42 MB，双击即用，绿色单文件。
+
+### 公式引擎的依赖修整
+
+上游 `katex-native 0.1.1` 把依赖钉在 `katex-rs 0.3` 与 `resvg 0.45`，带来两个问题：
+`katex-rs 0.4`（补了 `\reflectbox` / `\mathreflectbox` / `\mapsfrom`）用不上；
+项目里会同时编进 `usvg 0.45` 与 `0.51` 两份 SVG 栈。
+
+fork（`coma409/katex-native`，提交 `f0d8a2b`）做了这些改动：
+
+- `katex-rs` → `0.4`，`resvg` → `0.51`；
+- `resvg 0.51` 把字体从 `Options` 挪到 `Resolvers::font`：`svg_options()` 现在只返回默认
+  `usvg::Options`，字体库移到新的 `usvg_resolvers()`（`FontdbResolver` + 只装 KaTeX 字体的
+  `fontdb`，每个字面仍按真实 style/weight 注册）；
+- `raster` 特性额外打开 resvg 的 `fontdb`（usvg 0.51 把这个重导出放在该特性后面）；
+- 示例改成 `usvg::Tree::from_str(&svg, options, &resolvers)`；
+- `tests/katex/layouts.txt` 重新生成：KaTeX 的 128 个截图用例里有 6 个版式变了
+  （Align / LineBreak / Mapsfrom / Phase / Reflectbox / Sqrt），其中 3 个是「新支持的命令
+  不再报错、改为正常排版」。
+
+升级后项目侧的实测变化：`usvg` 只剩一份；公式命令覆盖 700/724 → **703/724**；
+`cargo test --workspace` 仍 156 项全过、零告警。
+
 
 ## 架构
 
@@ -160,7 +192,7 @@ crates/
 └── md-cli/       无头转换工具（批量导出与自动化验收）
 ```
 
-依赖全部为纯 Rust（无 C/C++ 构建步骤）：`comrak`、`katex-native`、`mermaid-svg`、
+依赖全部为纯 Rust（无 C/C++ 构建步骤）：`comrak`、`katex-native`（fork，见上）、`mermaid-svg`、
 `plantuml-core`、`rustybuzz`、`syntect`、`resvg`、`image`、`regex`、`base64`、`eframe`、`rfd`。
 
 ## 命令行工具
@@ -207,7 +239,7 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
    同一张图的序列必须统一用索引式或统一用坐标对。这些都已写进 `assets/samples/demo.md` 的样例。
 8. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
 9. 超宽的单行内容（超长公式、超长代码行）不折断。
-10. **公式的 HTML 专属命令做「降级渲染」**：`katex-rs` 0.4 / `katex-native` 0.1.1 会把
+10. **公式的 HTML 专属命令做「降级渲染」**：`katex-rs`（fork 里已升到 0.4）会把
     `\htmlId` / `\htmlClass` / `\htmlStyle` / `\href` / `\url` / `\includegraphics` 的命令名
     当文字画出来，`\tag` 则被静默丢弃。`md-core::texfix` 在送进引擎前改写：
     这些命令只保留内容（`\htmlStyle` 的 `color:` 会转成 `\textcolor`），`\url` 转成等宽的
