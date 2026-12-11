@@ -32,8 +32,8 @@ use crate::theme::Rgb;
 
 use super::expr::Expr;
 use super::model::{
-    Annotation, Axis, FunctionSeries, LegendPos, Marker, Orientation, Series, SeriesKind, Spec,
-    StackMode, XAxis,
+    Annotation, Axis, ChartType, FunctionSeries, LegendPos, Marker, Orientation, PieSpec,
+    RadarSeries, Series, SeriesKind, Slice, Spec, StackMode, XAxis,
 };
 
 /// 默认采样点数（函数采样没写 `samples N` 时）
@@ -43,6 +43,8 @@ const DEFAULT_SAMPLES: usize = 121;
 pub fn parse(source: &str) -> Result<Spec, String> {
     let mut spec = Spec::default();
     let mut in_style = false;
+    // `pie "Air"` 之后紧跟的 `* 名称 : 值` 列表项
+    let mut pie_awaits_items = false;
 
     for (index, raw_line) in source.lines().enumerate() {
         let line_no = index + 1;
@@ -86,6 +88,36 @@ pub fn parse(source: &str) -> Result<Spec, String> {
             continue;
         }
 
+        // 饼图的列表项：`* Nitrogen : 78` / `- Oxygen : 21`
+        // 顺手也接受单写一行的选项（`labels` / `percent` / `donut 40%`）
+        if pie_awaits_items {
+            if let Some(item) = strip_list_marker(line) {
+                let slice = parse_slice(item, line_no)?;
+                if let Some(pie) = spec.polar.pie.as_mut() {
+                    pie.slices.push(slice);
+                }
+                continue;
+            }
+            if let Some(pie) = spec.polar.pie.as_mut() {
+                let mut handled = true;
+                for word in line.split_whitespace() {
+                    match word.to_ascii_lowercase().as_str() {
+                        "labels" => pie.show_labels = true,
+                        "percent" => pie.show_percent = true,
+                        "donut" => pie.donut = pie.donut.or(Some(0.5)),
+                        other if parse_percent(other).is_some() => {
+                            pie.donut = Some(parse_percent(other).unwrap_or(0.5));
+                        }
+                        _ => handled = false,
+                    }
+                }
+                if handled {
+                    continue;
+                }
+            }
+            pie_awaits_items = false;
+        }
+
         let (keyword, rest) = split_keyword(line);
         match keyword.as_str() {
             "title" => spec.title = unquote(rest).trim().to_string(),
@@ -121,14 +153,49 @@ pub fn parse(source: &str) -> Result<Spec, String> {
                 };
             }
             "annotation" => spec.annotations.push(parse_annotation(rest, line_no)?),
+            "a-axis" | "aaxis" => {
+                let categories: Vec<String> = bracket_content(rest)
+                    .map(|inner| {
+                        split_top_level(inner, ',')
+                            .into_iter()
+                            .map(|item| unquote(item).trim().to_string())
+                            .filter(|item| !item.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if categories.is_empty() {
+                    return Err(format!(
+                        "第 {line_no} 行：a-axis 需要类目列表，例如 a-axis [Dev, Ops, QA]"
+                    ));
+                }
+                spec.polar.categories = categories;
+            }
+            "r-axis" | "raxis" => {
+                if lower.contains("circle") {
+                    spec.polar.circle_grid = true;
+                }
+                // `grid polygon` 是默认形状，两个关键字都摘掉，免得干扰范围/间距解析
+                let text = rest.replace("polygon", " ").replace("circle", " ");
+                let mut throwaway = Spec::default();
+                spec.polar.radial = parse_y_axis(&text, line_no, &mut throwaway)?;
+                // 雷达图的环本来就画，不吃全局 grid 开关
+                spec.polar.radial.grid = false;
+            }
+            "pie" => {
+                if spec.polar.pie.is_some() {
+                    return Err(format!("第 {line_no} 行：一张图里只能有一个 pie"));
+                }
+                let pie = parse_pie(rest, line_no)?;
+                pie_awaits_items = pie.slices.is_empty();
+                spec.polar.pie = Some(pie);
+            }
+            "radar" => {
+                let series = parse_radar(rest, line_no, &mut spec)?;
+                spec.polar.radar.push(series);
+            }
             "spacing" | "ticks" => {
                 return Err(format!(
                     "第 {line_no} 行：独立的 {keyword} 语句无效，请写在对应轴上（如 y-axis 0 --> 100 {keyword} …）"
-                ));
-            }
-            "pie" | "radar" => {
-                return Err(format!(
-                    "第 {line_no} 行：{keyword} 图暂不支持（本内核目前只做笛卡尔坐标图表：bar / line / area / scatter）"
                 ));
             }
             other => {
@@ -137,8 +204,28 @@ pub fn parse(source: &str) -> Result<Spec, String> {
         }
     }
 
-    if spec.series.is_empty() {
-        return Err("图表里没有任何数据序列（bar / line / area / scatter）".to_string());
+    match spec.chart_type() {
+        ChartType::Cartesian if spec.series.is_empty() => {
+            return Err("图表里没有任何数据序列（bar / line / area / scatter）".to_string());
+        }
+        ChartType::Pie => {
+            let pie = spec.polar.pie.as_ref().expect("已判定为饼图");
+            if pie.slices.is_empty() {
+                return Err("饼图里没有任何扇区数据".to_string());
+            }
+            if !spec.series.is_empty() {
+                return Err("饼图不能和 bar / line / area / scatter 混用".to_string());
+            }
+        }
+        ChartType::Radar => {
+            if !spec.series.is_empty() {
+                return Err("雷达图不能和 bar / line / area / scatter 混用".to_string());
+            }
+            if spec.polar.categories.len() < 3 && spec.polar.radar.iter().all(|s| s.values.len() < 3) {
+                return Err("雷达图至少需要 3 个类目（a-axis 或每条序列 3 个值）".to_string());
+            }
+        }
+        ChartType::Cartesian => {}
     }
     Ok(spec)
 }
@@ -295,6 +382,7 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
     let mut axis2 = false;
     let mut marker = Marker::Circle;
     let mut color: Option<Rgb> = None;
+    let mut show_values = false;
 
     // 尾部修饰词逐个摘除：颜色只认一次，其余可重复（顺序不限）
     loop {
@@ -312,7 +400,12 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
             text = trimmed;
             continue;
         }
-        if let Some(trimmed) = strip_trailing_word(&text, &["labels", "smooth", "curved"]) {
+        if let Some(trimmed) = strip_trailing_word(&text, &["labels"]) {
+            show_values = true;
+            text = trimmed;
+            continue;
+        }
+        if let Some(trimmed) = strip_trailing_word(&text, &["smooth", "curved"]) {
             text = trimmed;
             continue;
         }
@@ -355,6 +448,7 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
         color,
         axis2,
         marker,
+        show_values,
         ..Default::default()
     };
     if inner.contains('(') {
@@ -363,6 +457,8 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
             if item.is_empty() {
                 continue;
             }
+            // 逐点标签：`(1,2) "peak"`
+            let (item, label) = split_trailing_quoted(item);
             // 括号内的逗号会被 split_top_level 保护住，所以这里拿到的是一整个 (x,y)
             let body = item.trim_start_matches('(').trim_end_matches(')').trim();
             let parts = split_top_level(body, ',');
@@ -376,6 +472,7 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
                 format!("第 {line_no} 行：坐标对的 y 不是数字（{}）", parts[1].trim())
             })?;
             series.points.push((x, y));
+            series.labels.push(label);
         }
     } else {
         for item in split_top_level(inner, ',') {
@@ -383,9 +480,12 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
             if item.is_empty() {
                 continue;
             }
+            // 逐点标签：`5 "peak"`
+            let (item, label) = split_trailing_quoted(item);
             let value = parse_number(item)
                 .ok_or_else(|| format!("第 {line_no} 行：数据项不是数字（{item}）"))?;
             series.values.push(value);
+            series.labels.push(label);
         }
     }
     if series.values.is_empty() && series.points.is_empty() {
@@ -742,6 +842,209 @@ fn parse_color(token: &str) -> Option<Rgb> {
     }
 }
 
+// ── 饼图 / 雷达图 ──────────────────────────────────────────────────────
+
+/// 去掉列表项前缀（`*` / `-` / `+`），不是列表项返回 `None`。
+fn strip_list_marker(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    match chars.next()? {
+        '*' | '-' | '+' => {
+            let rest = &trimmed[1..];
+            if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                Some(rest.trim_start())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 把数据项尾部的引号标签摘出来：`5 "peak"` → (`5 `, Some("peak"))。
+fn split_trailing_quoted(item: &str) -> (&str, Option<String>) {
+    let trimmed = item.trim_end();
+    if !trimmed.ends_with('"') {
+        return (item, None);
+    }
+    // 从末尾往前找配对的引号
+    let bytes = trimmed.as_bytes();
+    let mut index = trimmed.len() - 1;
+    while index > 0 {
+        index -= 1;
+        if bytes[index] == b'"' {
+            let head = &trimmed[..index];
+            if head.ends_with(|ch: char| ch.is_ascii_digit() || ch == '.' || ch == ' ' || ch == ')') {
+                let label = trimmed[index + 1..trimmed.len() - 1].to_string();
+                return (head, Some(label));
+            }
+            break;
+        }
+    }
+    (item, None)
+}
+
+/// 一个扇区：`Nitrogen: 78` / `78` / `Oxygen : 21 #ff0000`。
+fn parse_slice(item: &str, line_no: usize) -> Result<Slice, String> {
+    let item = item.trim();
+    if item.is_empty() {
+        return Err(format!("第 {line_no} 行：饼图的扇区是空的"));
+    }
+    // 尾部颜色
+    let mut color = None;
+    let mut body = item;
+    if let Some((before, token)) = split_last_token(item) {
+        if let Some(parsed) = parse_color(token) {
+            color = Some(parsed);
+            body = before;
+        }
+    }
+    let (label, value_text) = match body.split_once(':') {
+        Some((left, right)) => (unquote(left).trim().to_string(), right.trim()),
+        None => (String::new(), body.trim()),
+    };
+    let value = parse_number(value_text)
+        .ok_or_else(|| format!("第 {line_no} 行：扇区「{}」的值不是数字", item))?;
+    if value < 0.0 {
+        return Err(format!("第 {line_no} 行：饼图不能有负值（{item}）"));
+    }
+    Ok(Slice {
+        label,
+        value,
+        color,
+    })
+}
+
+/// `pie "Air" [Nitrogen: 78, Oxygen: 21] labels percent donut 40%`
+fn parse_pie(rest: &str, line_no: usize) -> Result<PieSpec, String> {
+    let mut text = rest.trim().to_string();
+    let mut pie = PieSpec::default();
+    if let Some((quoted, after)) = take_quoted(&text) {
+        pie.name = quoted.trim().to_string();
+        text = after.trim().to_string();
+    }
+    // 选项（顺序任意）
+    let mut remaining = String::new();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index].to_ascii_lowercase();
+        match word.as_str() {
+            "labels" => pie.show_labels = true,
+            "percent" => pie.show_percent = true,
+            "donut" => {
+                let next = words.get(index + 1).copied().unwrap_or_default();
+                if let Some(hole) = parse_percent(next) {
+                    pie.donut = Some(hole);
+                    index += 1;
+                } else {
+                    pie.donut = Some(0.5);
+                }
+            }
+            _ => {
+                remaining.push_str(words[index]);
+                remaining.push(' ');
+            }
+        }
+        index += 1;
+    }
+    let remaining = remaining.trim().to_string();
+    if let Some(inner) = bracket_content(&remaining) {
+        for item in split_top_level(inner, ',') {
+            if item.trim().is_empty() {
+                continue;
+            }
+            pie.slices.push(parse_slice(item, line_no)?);
+        }
+    } else if !remaining.is_empty() {
+        return Err(format!(
+            "第 {line_no} 行：pie 的数据要写在方括号里，例如 pie \"占比\" [A: 60, B: 40]"
+        ));
+    }
+    if !pie.slices.is_empty() && pie.slices.iter().all(|slice| slice.value <= 0.0) {
+        return Err(format!("第 {line_no} 行：饼图至少要有一个大于 0 的扇区"));
+    }
+    Ok(pie)
+}
+
+/// `40%` → 0.4；`0.4` → 0.4；不是比例时返回 `None`。
+fn parse_percent(text: &str) -> Option<f32> {
+    let text = text.trim();
+    if let Some(number) = text.strip_suffix('%') {
+        let value: f32 = number.trim().parse().ok()?;
+        return Some((value / 100.0).clamp(0.0, 0.95));
+    }
+    let value: f32 = text.parse().ok()?;
+    if (0.0..=0.95).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// `radar "Team 1" [4, 3, 5] #3366CC labels` / `radar "Team 2" [QA: 2, Dev: 5]`
+fn parse_radar(rest: &str, line_no: usize, spec: &mut Spec) -> Result<RadarSeries, String> {
+    let mut text = rest.trim().to_string();
+    let mut series = RadarSeries::default();
+    if let Some((quoted, after)) = take_quoted(&text) {
+        series.name = quoted.trim().to_string();
+        text = after.trim().to_string();
+    }
+    // 尾部修饰词：颜色、labels
+    loop {
+        if let Some((before, token)) = split_last_token(&text) {
+            if let Some(color) = parse_color(token) {
+                series.color = Some(color);
+                text = before.to_string();
+                continue;
+            }
+            if token.eq_ignore_ascii_case("labels") {
+                series.show_labels = true;
+                text = before.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+
+    let Some(inner) = bracket_content(&text) else {
+        return Err(format!(
+            "第 {line_no} 行：radar 的数据要写在方括号里，例如 radar \"A\" [4, 3, 5]"
+        ));
+    };
+    let mut keys: Vec<String> = Vec::new();
+    for item in split_top_level(inner, ',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value_text) = match item.split_once(':') {
+            Some((left, right)) => (Some(unquote(left).trim().to_string()), right.trim()),
+            None => (None, item),
+        };
+        if let Some(key) = &key {
+            keys.push(key.clone());
+        }
+        // 缺值：`-` 或空
+        let value = if value_text.is_empty() || value_text == "-" || value_text.eq_ignore_ascii_case("null") {
+            None
+        } else {
+            Some(parse_number(value_text).ok_or_else(|| {
+                format!("第 {line_no} 行：radar 的值不是数字（{item}）")
+            })?)
+        };
+        series.values.push(value);
+    }
+    if series.values.is_empty() {
+        return Err(format!("第 {line_no} 行：radar 没有任何值"));
+    }
+    // 值里带了名字、而 a-axis 没给：就用它们当角度类目
+    if spec.polar.categories.is_empty() && !keys.is_empty() && keys.len() == series.values.len() {
+        spec.polar.categories = keys;
+    }
+    Ok(series)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,6 +1233,65 @@ mod tests {
         assert!(function.range.is_none(), "没写区间时应跟随 x 轴");
         let points = function.expr.sample(-6.0, 6.0, 13);
         assert!(points.iter().all(|(_, y)| y.abs() <= 1.0 + 1e-9));
+    }
+
+    #[test]
+    fn parses_pie_with_options_and_list_items() {
+        let spec = parse("pie \"空气\" [Nitrogen: 78, Oxygen: 21] labels percent donut 40%\n")
+            .expect("饼图应能解析");
+        let pie = spec.polar.pie.as_ref().expect("应有饼图");
+        assert_eq!(pie.name, "空气");
+        assert_eq!(pie.slices.len(), 2);
+        assert_eq!(pie.slices[0].label, "Nitrogen");
+        assert!((pie.slices[0].value - 78.0).abs() < 1e-9);
+        assert!(pie.show_labels && pie.show_percent);
+        assert!((pie.donut.unwrap() - 0.4).abs() < 1e-6);
+        assert_eq!(spec.chart_type(), ChartType::Pie);
+
+        // 列表式：`pie "x"` 后面跟 `* 名称 : 值`
+        let listed = parse("pie \"占比\"\n* 甲 : 60\n* 乙 : 40\n").expect("列表式应能解析");
+        let pie = listed.polar.pie.as_ref().unwrap();
+        assert_eq!(pie.slices.len(), 2);
+        assert_eq!(pie.slices[1].label, "乙");
+    }
+
+    #[test]
+    fn parses_radar_with_a_axis_and_keys() {
+        let spec = parse(
+            "radar \"Team\" [4, 3, 5] #3366CC labels\nradar \"B\" [QA: 2, Dev: 5, Ops: 3]\n\
+             a-axis [Dev, Ops, QA]\nr-axis 0 --> 5 spacing 1 circle\n",
+        )
+        .expect("雷达图应能解析");
+        assert_eq!(spec.polar.radar.len(), 2);
+        assert_eq!(spec.polar.radar[0].name, "Team");
+        assert!(spec.polar.radar[0].show_labels);
+        assert_eq!(spec.polar.radar[0].values.len(), 3);
+        assert_eq!(spec.polar.categories, vec!["Dev", "Ops", "QA"]);
+        assert!(spec.polar.circle_grid);
+        assert_eq!(spec.polar.radial.range, Some((0.0, 5.0)));
+        assert_eq!(spec.chart_type(), ChartType::Radar);
+
+        // 没写 a-axis 时，值里的键就是类目
+        let keyed = parse("radar \"A\" [QA: 2, Dev: 5, Ops: 3]\n").expect("键应能当类目");
+        assert_eq!(keyed.polar.categories, vec!["QA", "Dev", "Ops"]);
+    }
+
+    #[test]
+    fn parses_point_labels() {
+        let spec = parse("xychart\nbar \"s\" [3 \"峰值\", 7] labels\n").expect("点标签应能解析");
+        let series = &spec.series[0];
+        assert_eq!(series.labels[0].as_deref(), Some("峰值"));
+        assert_eq!(series.labels[1], None);
+        assert!(series.show_values);
+        assert_eq!(series.values, vec![3.0, 7.0]);
+    }
+
+    #[test]
+    fn rejects_polar_mixing_and_bad_values() {
+        assert!(parse("pie \"p\" [A: 1, B: -2]\n").is_err(), "负值应报错");
+        assert!(parse("pie \"p\" [A: 0]\n").is_err(), "全零应报错");
+        assert!(parse("pie \"p\" [A: 1, B: 2]\nbar [1]\n").is_err(), "混用应报错");
+        assert!(parse("radar \"r\" [1, 2]\n").is_err(), "少于 3 个类目应报错");
     }
 
     #[test]

@@ -91,6 +91,10 @@ pub struct Series {
     pub values: Vec<f64>,
     /// 坐标对数据：`[(-10,0), (2,10)]`，非空时优先按 x 定位。
     pub points: Vec<(f64, f64)>,
+    /// 逐点标签（`[5 "peak", 6]` 里的 `peak`），与数据点一一对应
+    pub labels: Vec<Option<String>>,
+    /// `labels` 后缀：每个点都写数值
+    pub show_values: bool,
     /// 函数采样（与上面两种互斥）
     pub function: Option<FunctionSeries>,
     /// 挂到副轴上（PlantUML 的 `v2` 后缀）
@@ -152,7 +156,67 @@ pub struct Annotation {
     pub arrow: bool,
 }
 
-/// 一张 XY 图表的完整描述。
+/// 饼图的一片（PlantUML `pie "Air" [Nitrogen: 78, Oxygen: 21]`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slice {
+    pub label: String,
+    pub value: f64,
+    pub color: Option<Rgb>,
+}
+
+/// 一张饼图。PlantUML 只允许一个 `pie` 语句。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PieSpec {
+    pub name: String,
+    pub slices: Vec<Slice>,
+    /// `labels`：在扇区里写数值
+    pub show_labels: bool,
+    /// `percent`：在扇区里写占比
+    pub show_percent: bool,
+    /// `donut [40%]`：环形（内孔半径占外半径的比例，默认 0.5）
+    pub donut: Option<f32>,
+}
+
+/// 一条雷达序列（PlantUML `radar "Team 1" [4, 3, 5] #3366CC labels`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RadarSeries {
+    pub name: String,
+    pub color: Option<Rgb>,
+    /// 值按角度类目顺序；`None` 表示缺值（画到圆心，与 PlantUML 一致）
+    pub values: Vec<Option<f64>>,
+    /// `labels`：在每个顶点写数值
+    pub show_labels: bool,
+}
+
+/// 极坐标图（饼图 / 雷达图）的公共部分。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolarSpec {
+    /// 角度类目（`a-axis [Dev, Ops, QA]`），雷达图绕圈、饼图按序取色
+    pub categories: Vec<String>,
+    /// 径向刻度（`r-axis 0 --> 5 spacing 1 grid circle`）
+    pub radial: Axis,
+    /// 网格环画成圆（`circle`）而不是多边形（`polygon`，默认）
+    pub circle_grid: bool,
+    pub pie: Option<PieSpec>,
+    pub radar: Vec<RadarSeries>,
+}
+
+impl PolarSpec {
+    pub fn is_empty(&self) -> bool {
+        self.pie.is_none() && self.radar.is_empty()
+    }
+}
+
+/// 图表的三种形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartType {
+    /// 笛卡尔坐标（柱/折线/面积/散点）
+    Cartesian,
+    Pie,
+    Radar,
+}
+
+/// 一张图表的完整描述。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {
     pub title: String,
@@ -167,15 +231,43 @@ pub struct Spec {
     pub legend: Option<LegendPos>,
     pub series: Vec<Series>,
     pub annotations: Vec<Annotation>,
+    /// 饼图 / 雷达图（与 `series` 互斥）
+    pub polar: PolarSpec,
 }
 
 impl Spec {
+    /// 这是哪种图。
+    pub fn chart_type(&self) -> ChartType {
+        if self.polar.pie.is_some() {
+            ChartType::Pie
+        } else if !self.polar.radar.is_empty() {
+            ChartType::Radar
+        } else {
+            ChartType::Cartesian
+        }
+    }
+
     /// 是否有需要进图例的序列（有名字的才算）。
     pub fn legend_entries(&self) -> usize {
-        self.series
-            .iter()
-            .filter(|series| !series.name.trim().is_empty())
-            .count()
+        match self.chart_type() {
+            ChartType::Pie => self
+                .polar
+                .pie
+                .as_ref()
+                .map(|pie| pie.slices.iter().filter(|slice| !slice.label.is_empty()).count())
+                .unwrap_or(0),
+            ChartType::Radar => self
+                .polar
+                .radar
+                .iter()
+                .filter(|series| !series.name.trim().is_empty())
+                .count(),
+            ChartType::Cartesian => self
+                .series
+                .iter()
+                .filter(|series| !series.name.trim().is_empty())
+                .count(),
+        }
     }
 
     /// 是否用到副轴。

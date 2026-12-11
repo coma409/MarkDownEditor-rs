@@ -154,6 +154,7 @@ pub struct MarkerPoint {
     pub y: f32,
     pub shape: Marker,
     pub color: Rgb,
+    pub size: f32,
 }
 
 /// 一条标注：文字 +（可选）指向数据点的箭头。
@@ -198,6 +199,20 @@ pub struct ChartLayout {
     pub markers: Vec<MarkerPoint>,
     pub annotations: Vec<AnnotationMark>,
     pub legend: Vec<LegendItem>,
+    /// 极坐标图（饼图/雷达图）的填充形状：扇区、环、雷达多边形
+    pub shapes: Vec<Shape>,
+    /// 自由摆放的文字（扇区标签、雷达顶点值、数据点标签）
+    pub texts: Vec<Label>,
+}
+
+/// 一个填充形状：闭合点序列 + 填充/描边。
+#[derive(Clone, Debug, Default)]
+pub struct Shape {
+    pub points: Vec<(f32, f32)>,
+    pub fill: Option<crate::theme::Rgb>,
+    pub fill_opacity: f32,
+    pub stroke: Option<crate::theme::Rgb>,
+    pub stroke_width: f32,
 }
 
 impl ChartLayout {
@@ -676,10 +691,49 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
                         y,
                         shape: series.marker,
                         color,
+                        size: MARKER_SIZE,
                     });
                 }
             }
             SeriesKind::Bar => {}
+        }
+    }
+
+    // ── 数据点标签 ──────────────────────────────────────────────────────
+    // `bar [1, 2] labels` 写数值；`[5 "peak"]` 写自定义文字（自定义优先）。
+    let mut texts: Vec<Label> = Vec::new();
+    for (index, series) in spec.series.iter().enumerate() {
+        if !series.show_values && series.labels.iter().all(|label| label.is_none()) {
+            continue;
+        }
+        let color = series.color.unwrap_or(PALETTE[index % PALETTE.len()]);
+        for (slot, point) in series_points[index].iter().enumerate() {
+            let custom = series.labels.get(slot).cloned().flatten();
+            let text = match custom {
+                Some(label) if !label.trim().is_empty() => label,
+                Some(_) => continue,
+                None if series.show_values => ticks::format_tick(point.y),
+                None => continue,
+            };
+            let (x, y) = point_px(*point, series.axis2);
+            // 柱子的值写在柱顶正中；折线/面积/散点写在点的右上方——
+            // 两类都居中会在「柱子刚好托着折线」时叠字
+            let (label_x, label_y, anchor) = if horizontal {
+                (x + 6.0, y + FONT_TICK * 0.35, Anchor::Start)
+            } else if matches!(series.kind, SeriesKind::Bar) {
+                (x, y - 6.0, Anchor::Middle)
+            } else {
+                (x + 5.0, y - 7.0, Anchor::Start)
+            };
+            texts.push(Label {
+                text,
+                x: label_x,
+                y: label_y,
+                size: FONT_TICK,
+                anchor,
+                rotate: false,
+                color,
+            });
         }
     }
 
@@ -1052,6 +1106,8 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
         markers,
         annotations,
         legend,
+        shapes: Vec::new(),
+        texts,
     })
 }
 

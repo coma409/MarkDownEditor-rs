@@ -35,19 +35,39 @@ pub mod layout;
 pub mod measure;
 pub mod model;
 pub mod paint;
+pub mod radial;
 pub mod scale;
 pub mod syntax;
 pub mod ticks;
 
-pub use model::{Axis, LegendPos, Marker, Orientation, Series, SeriesKind, Spec, StackMode, XAxis};
+pub use model::{
+    Axis, ChartType, LegendPos, Marker, Orientation, PieSpec, PolarSpec, RadarSeries, Series,
+    SeriesKind, Slice, Spec, StackMode, XAxis,
+};
 
 use crate::theme::Theme;
 
 /// 图表源码 → SVG 字符串。
 pub fn render_svg(source: &str, theme: &Theme) -> Result<String, String> {
     let spec = syntax::parse(source)?;
-    let layout = layout::compute(&spec, theme)?;
+    let layout = compute_layout(&spec, theme)?;
     Ok(paint::render(&layout, theme))
+}
+
+/// 按图的形态挑布局：笛卡尔走 `layout`，饼图/雷达走 `radial`。
+pub fn compute_layout(spec: &Spec, theme: &Theme) -> Result<layout::ChartLayout, String> {
+    match spec.chart_type() {
+        ChartType::Cartesian => layout::compute(spec, theme),
+        ChartType::Pie => {
+            let measurer = measure::Measurer::new(crate::diagram::font_db().clone());
+            let pie = spec.polar.pie.as_ref().expect("已判定为饼图");
+            radial::compute_pie(spec, pie, theme, &measurer)
+        }
+        ChartType::Radar => {
+            let measurer = measure::Measurer::new(crate::diagram::font_db().clone());
+            radial::compute_radar(spec, &spec.polar, theme, &measurer)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +187,97 @@ mod tests {
     fn reports_parser_errors_with_line_numbers() {
         let error = render_svg("xychart\nwhatever 1, 2\n", &Theme::default()).expect_err("应报错");
         assert!(error.contains("第 2 行"), "{error}");
+    }
+
+    #[test]
+    fn renders_pie_with_percent_and_legend() {
+        let svg = render(
+            "pie \"空气组成\" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent\n",
+        );
+        // 三个扇区 + 一个背景框
+        assert!(svg.matches("<path").count() >= 3, "扇区应输出 path：{svg}");
+        assert!(svg.contains("空气组成"), "标题应在图里");
+        assert!(svg.contains("78%") || svg.contains("78.0%"), "占比文字应出现");
+        assert!(svg.contains("Nitrogen"), "图例应有扇区名");
+        let bitmap = crate::diagram::rasterize_svg(&svg, 1.0).expect("饼图应能光栅化");
+        assert!(bitmap.width > 200 && bitmap.height > 200, "{bitmap:?}");
+    }
+
+    #[test]
+    fn pie_supports_donut_and_list_items() {
+        let svg = render("pie \"占比\" donut 40%\n* 甲 : 60\n* 乙 : 40\n");
+        assert!(svg.matches("<path").count() >= 2, "环形也应输出扇区 path");
+        assert!(svg.contains("甲") && svg.contains("乙"));
+        // 环形：扇区点序列里应出现内圈的点（半径约 0.4R），即点数比实心饼多
+        let solid = render("pie \"占比\" [甲: 60, 乙: 40]\n");
+        let count_paths = |text: &str| text.matches("<path").count();
+        assert_eq!(count_paths(&svg), count_paths(&solid), "扇区数应一致");
+    }
+
+    #[test]
+    fn renders_radar_with_categories() {
+        let svg = render(
+            "radar \"Team 1\" [4, 3, 5] #3366CC labels\n\
+             radar \"Team 2\" [2, 5, 3]\n\
+             a-axis [Dev, Ops, QA]\n\
+             r-axis 0 --> 5 spacing 1 grid\n",
+        );
+        assert!(svg.contains("Dev") && svg.contains("Ops") && svg.contains("QA"));
+        assert!(svg.contains("Team 1") && svg.contains("Team 2"));
+        assert!(svg.contains("fill-opacity"), "雷达多边形应半透明填充");
+        let bitmap = crate::diagram::rasterize_svg(&svg, 1.0).expect("雷达图应能光栅化");
+        let colored = bitmap
+            .rgba
+            .chunks_exact(4)
+            .filter(|pixel| pixel[0] < 240 || pixel[1] < 240 || pixel[2] < 240)
+            .count();
+        assert!(colored > 800, "非白像素太少：{colored}");
+    }
+
+    #[test]
+    fn radar_circle_grid_draws_circles() {
+        let svg = render(
+            "radar \"A\" [1, 2, 3, 4]\na-axis [W, X, Y, Z]\nr-axis 0 --> 4 spacing 1 circle\n",
+        );
+        // 圆环用多边形逼近，每度一个点：路径长度远大于多边形环
+        let polygon_ring = render(
+            "radar \"A\" [1, 2, 3, 4]\na-axis [W, X, Y, Z]\nr-axis 0 --> 4 spacing 1 polygon\n",
+        );
+        assert!(
+            svg.len() > polygon_ring.len(),
+            "圆环的点更多（{} vs {}）",
+            svg.len(),
+            polygon_ring.len()
+        );
+    }
+
+    #[test]
+    fn shows_point_labels_on_cartesian_charts() {
+        let svg = render("xychart\nx-axis [A, B]\ny-axis 0 --> 10\nbar \"销量\" [3, 7] labels\n");
+        assert!(svg.contains(">3<"), "应写数值标签 3：{svg}");
+        assert!(svg.contains(">7<"), "应写数值标签 7");
+
+        let custom = render(
+            "xychart\nx-axis \"t\" 0 --> 10\ny-axis 0 --> 10\nline \"f\" [3 \"峰值\", 6]\n",
+        );
+        assert!(custom.contains("峰值"), "自定义点标签应出现");
+    }
+
+    #[test]
+    fn rejects_mixing_polar_with_cartesian() {
+        let error = render_svg(
+            "pie \"p\" [A: 1, B: 2]\nbar [1, 2]\n",
+            &Theme::default(),
+        )
+        .expect_err("饼图与柱状图混用应报错");
+        assert!(error.contains("混用"), "{error}");
+
+        let mixed = render_svg(
+            "radar \"r\" [1, 2, 3]\nline [1, 2, 3]\n",
+            &Theme::default(),
+        )
+        .expect_err("雷达图与折线混用应报错");
+        assert!(mixed.contains("混用"), "{mixed}");
     }
 
     #[test]

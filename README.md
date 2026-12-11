@@ -34,7 +34,7 @@
 | 代码高亮 | `syntect`，按语言着色 |
 | Mermaid | `mermaid-svg`，纯 Rust 渲染成 SVG 再光栅化 |
 | PlantUML | `plantuml-core`，纯 Rust（**不需要 Java 和 Graphviz**） |
-| XY 坐标图表 | 自实现内核 `md-core::chart`：`xychart` / `chart` 代码块，柱/折线/面积/散点、类目轴与数值轴、坐标对、堆叠、横向、双轴、标注、自定义刻度、函数采样（详见下文） |
+| XY 坐标图表 | 自实现内核 `md-core::chart`：`xychart` / `chart` 代码块，柱/折线/面积/散点、类目轴与数值轴、坐标对、堆叠、横向、双轴、标注、自定义刻度、函数采样、数据点标签；另有**饼图/环形图**与**雷达图**（详见下文） |
 | 图片 | 本地相对路径、绝对路径、`data:` URI 里的 base64 内嵌图 |
 | 表格 | 手绘等宽网格：列宽均分、同行等高、单元格垂直居中 |
 
@@ -98,6 +98,7 @@ line "Trajectory" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
   （数值轴支持 `spacing N` 自定义间距与 `ticks [0:"差", 100:"好"]` 自定义标签）
 - 序列：`bar` / `line` / `area` / `scatter`，可带名称（进图例）与颜色（`#rrggbb`、`#rgb` 或少量颜色名）
 - 数据：索引式 `[45, 62, 58]`、坐标对 `[(-10,0), (2,10)]`，或函数采样 `line (t, 0.5*t*t) samples 41`
+- 数值标签：`labels` 给每个点写数值，`[5 "峰值", 6]` 给单个点写自定义文字
 - 布局：`stackMode grouped|stacked`（柱与面积都支持堆叠）、`orientation horizontal` 横向、
   副轴 `v2-axis` + 序列后缀 `v2`、标注 `annotation "峰值" at (Q4, 70) <<arrow>>`
 - 其它：`title`、`grid`、`legend right|bottom`；范围含 0 时 x 轴自动落在零线上
@@ -119,6 +120,44 @@ grid
 legend right
 ```
 ````
+
+**饼图 / 环形图 / 雷达图**
+
+同一套 `pie` / `radar` 语法（沿用 PlantUML `@startchart` 的写法），几何照它的
+`PieRenderer` / `RadarRenderer`：外半径 140、角度从 12 点起顺时针、雷达填充半透明、
+缺值画到圆心、环画在径向刻度上。
+
+````text
+```chart
+pie "空气组成" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent
+```
+````
+
+````text
+```chart
+pie "代码行数占比" donut 45%
+* Rust : 42000
+* TypeScript : 8000
+* 文档 : 3000
+labels percent
+```
+````
+
+````text
+```chart
+radar "本季" [82, 70, 91, 63, 78, 85] #4caf50
+radar "上季" [70, 65, 80, 70, 72, 66] #e0632f
+a-axis [性能, 易用, 稳定, 文档, 生态, 价格]
+r-axis 0 --> 100 spacing 25 circle
+legend right
+```
+````
+
+- 饼图：`labels` 写数值、`percent` 写占比、`donut [40%]` 画环形；名字**默认绕圈写**，
+  写了 `legend` 才收进图例（与 PlantUML 一致）；扇区文字按底色亮度自动选黑/白
+- 雷达图：`a-axis` 给角度类目（没写时取序列里的键），`r-axis` 给径向刻度，
+  `grid circle` 圆环 / 默认多边形环；序列名默认进图例（不写名字就分不清哪条是谁）
+- 极坐标图不能与 `bar`/`line`/`area`/`scatter` 混用，混写直接报错并给行号
 
 ## 性能
 
@@ -213,8 +252,11 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
 4. `mermaid-svg` / `plantuml-core` 是纯 Rust 重实现，极冷门语法不支持时显示错误块（含源码），不崩溃。
 5. 图表（Mermaid/PlantUML/XY 图表）**同步**渲染（尺寸无法预知，异步会引起布局跳动）；
    公式与图片是异步的。
-6. XY 坐标图表：`pie` / `radar` 未实现（写成这些会报「图谱类型暂不支持」并带行号）；
+6. XY 坐标图表已支持 `bar`/`line`/`area`/`scatter`、类目与数值轴、坐标对、堆叠、横向、双轴、
+   标注、自定义刻度、函数采样、数值标签，以及饼图/环形图与雷达图；
    函数采样只支持一元表达式（`+ - * / ^`、括号、`sin/cos/tan/sqrt/abs/exp/ln/log/floor/ceil/round`）。
+7. 饼图/雷达图的弧线用多边形逼近（每 1° 一个点），不是 SVG 的 `A` 命令——肉眼无差，
+   但导出后在矢量软件里放极大能看出折线。
 7. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
 8. 超宽的单行内容（超长公式、超长代码行）不折断。
 

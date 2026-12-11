@@ -36,6 +36,11 @@ pub fn render(layout: &ChartLayout, theme: &Theme) -> String {
         line(&mut out, seg, &theme.rule.css(), AXIS_STROKE);
     }
 
+    // 极坐标形状（饼图扇区、雷达环与多边形）：先填充后描边，填充在数据下面
+    for shape in &layout.shapes {
+        shape_path(&mut out, shape);
+    }
+
     // 面积填充（在折线之下）
     for area in &layout.areas {
         area_path(&mut out, area);
@@ -121,6 +126,9 @@ pub fn render(layout: &ChartLayout, theme: &Theme) -> String {
     for tick in &layout.cat_ticks {
         text(&mut out, &tick.label);
     }
+    for label in &layout.texts {
+        text(&mut out, label);
+    }
 
     // 图例
     for item in &layout.legend {
@@ -170,6 +178,33 @@ fn area_path(out: &mut String, area: &Area) {
     ));
 }
 
+/// 一个填充形状：闭合点序列，可选描边。
+fn shape_path(out: &mut String, shape: &super::layout::Shape) {
+    let points = closed_polygon_points(&shape.points);
+    if points.is_empty() {
+        return;
+    }
+    let fill = match (shape.fill, shape.fill_opacity) {
+        (Some(color), opacity) => format!(
+            r#" fill="{}" fill-opacity="{:.2}""#,
+            color.css(),
+            opacity.clamp(0.0, 1.0)
+        ),
+        (None, _) => r#" fill="none""#.to_string(),
+    };
+    let stroke = match shape.stroke {
+        Some(color) => format!(
+            r#" stroke="{}" stroke-width="{:.2}" stroke-linejoin="round""#,
+            color.css(),
+            shape.stroke_width
+        ),
+        None => String::new(),
+    };
+    out.push_str(&format!(
+        r#"<path d="{points}"{fill}{stroke}/>"#
+    ));
+}
+
 /// 多边形点序列 → `M… L… Z`。
 fn closed_polygon_points(points: &[(f32, f32)]) -> String {
     let mut path = String::new();
@@ -206,7 +241,7 @@ fn polyline_path(points: &[(f32, f32)]) -> String {
 
 /// 散点标记形状。
 fn marker_shape(out: &mut String, marker: &MarkerPoint) {
-    let size = super::layout::MARKER_SIZE;
+    let size = marker.size;
     let fill = marker.color.css();
     match marker.shape {
         Marker::Circle => out.push_str(&format!(

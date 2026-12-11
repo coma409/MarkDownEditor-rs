@@ -227,6 +227,44 @@ line "t/8" (t, t/8) samples 21 #95a5a6
 legend bottom
 ```
 
+数据点标签（`labels` 写数值，`5 "峰值"` 写自定义文字）：
+
+```xychart
+title 数值标签
+x-axis [Q1, Q2, Q3, Q4]
+y-axis 0 --> 100
+bar "营收" [45, 62, 58, 70] #3498db labels
+line "目标" [50 "低", 55 "中", 60 "偏高", 65] #e74c3c labels
+legend right
+```
+
+饼图（名字默认绕圈写，扇区里可写数值与占比）：
+
+```chart
+pie "空气组成" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent
+```
+
+环形图（`donut` 可带内孔比例）+ 列表式数据：
+
+```chart
+pie "代码行数占比" donut 45%
+* Rust : 42000
+* TypeScript : 8000
+* 文档 : 3000
+* 其它 : 2000
+labels percent
+```
+
+雷达图（`a-axis` 角度类目、`r-axis` 径向刻度、`circle` 圆环网格）：
+
+```chart
+title 能力对比
+radar "本季" [82, 70, 91, 63, 78, 85] #4caf50
+radar "上季" [70, 65, 80, 70, 72, 66] #e0632f
+a-axis [性能, 易用, 稳定, 文档, 生态, 价格]
+r-axis 0 --> 100 spacing 25 circle
+```
+
 ## 八、中文排版
 
 中文段落应当正常显示，不出现方块字符。英文混排 Rust / KaTeX / Mermaid 应当对齐，标点「引号」、全角逗号，以及 1 + 1 = 2 这种半角混排都要正常。
