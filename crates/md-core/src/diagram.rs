@@ -85,10 +85,10 @@ pub fn render_svg_with_theme(
             mermaid_svg::render(source).map_err(|err| format!("Mermaid 渲染失败：{err:?}"))
         }
         DiagramKind::Plantuml => {
-            // `@startchart` 是后来的 chart 语法，plantuml-core 还不认；这里转交自实现的图表内核
-            if source.contains("@startchart") {
-                return chart::render_svg(source, theme);
-            }
+            // `@startchart` 交给 `plantuml-core` 自己的 chart 引擎（0.6.0 起已内置，PLAN 里
+            // CHART 类 fixtures 217/217 达标）——保真度贴近上游 Java 版。
+            // 我们自研的 `chart` 内核只负责 Mermaid 方言（`xychart`）与它没有的扩展
+            // （函数采样、图例换列等），不再拦截 PlantUML 写法。
             plantuml_core::render(source).map_err(|err| format!("PlantUML 渲染失败：{err:?}"))
         }
         DiagramKind::Chart => chart::render_svg(source, theme),
@@ -104,16 +104,29 @@ pub(crate) fn font_db() -> &'static Arc<usvg::fontdb::Database> {
     })
 }
 
-fn usvg_options() -> usvg::Options<'static> {
-    let mut options = usvg::Options::default();
-    options.fontdb = font_db().clone();
-    options
+/// usvg 0.51 起字体不再挂在 `Options` 上，而是作为 `Resolvers.font` 传入；
+/// 这里复用同一份 fontdb（图表测量与光栅化必须同源，否则量出来的宽度画不出来）。
+fn font_resolver() -> &'static usvg::FontdbResolver {
+    static RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    RESOLVER.get_or_init(|| usvg::FontdbResolver::new(|| font_db().clone()))
+}
+
+fn usvg_options() -> usvg::Options {
+    usvg::Options::default()
+}
+
+fn usvg_resolvers() -> usvg::Resolvers<'static> {
+    usvg::Resolvers {
+        font: font_resolver(),
+        ..usvg::Resolvers::default()
+    }
 }
 
 /// SVG → 位图。`scale` 为像素倍率（1.0 = 按 SVG 自身尺寸）。
 pub fn rasterize_svg(svg: &str, scale: f32) -> Result<Bitmap, String> {
     let options = usvg_options();
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|err| format!("SVG 解析失败：{err}"))?;
+    let tree = usvg::Tree::from_str(svg, &options, &usvg_resolvers())
+        .map_err(|err| format!("SVG 解析失败：{err}"))?;
     let size = tree.size();
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let width = (size.width() * scale).ceil().max(1.0) as u32;

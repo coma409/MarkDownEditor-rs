@@ -68,10 +68,8 @@
 
 **XY 坐标图表**
 
-PlantUML 直到 1.2026.0 才有 chart 图，`plantuml-core` 尚未跟进；Mermaid 的 `xychart-beta`
-也不在 `mermaid-svg` 能力内（两者实测都只画出「语法错误」框）。所以在 `md-core::chart`
-里自实现了一套：骨架照 Mermaid 的分层（文法 → 模型 → 布局 → 绘制）与 d3 刻度算法，
-再把 PlantUML `@startchart` 的写法解析成同一套模型。两种写法都认：
+`md-core::chart` 是一套自实现的 XY 图表内核：骨架照 Mermaid 的分层（文法 → 模型 → 布局 → 绘制）
+与 d3 刻度算法，同时解析 PlantUML `@startchart` 的写法。两种写法都认：
 
 ````text
 ```xychart
@@ -104,6 +102,12 @@ line "Trajectory" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
 - 其它：`title`、`grid`、`legend right|bottom`；范围含 0 时 x 轴自动落在零线上
 - 文字用真实字形测量（`fontdb` + `rustybuzz`，与光栅化同一套字体），中文标签不会被裁
 - 类目多到标签会挤在一起时自动抽稀（只省标签，刻度线全画）
+
+**围栏怎么分工**：` ````xychart` / ` ````chart` 代码块走上面这套自研内核；
+` ````plantuml` 代码块里写 `@startchart` 则交给 `plantuml-core` 自己的 chart 引擎
+（它从 0.6.0 起内置 chart，且对上游 fixtures 100% 达标，保真度更贴近 Java 原版）。
+也就是说 PlantUML 写法的用户得到“上游一致”的输出，Mermaid 写法与扩展能力（函数采样、
+图例换列、异步光栅化、跟随主题配色）由自研内核提供。
 
 ````text
 ```xychart
@@ -260,8 +264,18 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
    函数采样只支持一元表达式（`+ - * / ^`、括号、`sin/cos/tan/sqrt/abs/exp/ln/log/floor/ceil/round`）。
 7. 饼图/雷达图的弧线用多边形逼近（每 1° 一个点），不是 SVG 的 `A` 命令——肉眼无差，
    但导出后在矢量软件里放极大能看出折线。
-7. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
-8. 超宽的单行内容（超长公式、超长代码行）不折断。
+8. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
+9. 超宽的单行内容（超长公式、超长代码行）不折断。
+10. **公式的 HTML 专属命令做「降级渲染」**：`katex-rs` 0.4 / `katex-native` 0.1.1 会把
+    `\htmlId` / `\htmlClass` / `\htmlStyle` / `\href` / `\url` / `\includegraphics` 的命令名
+    当文字画出来，`\tag` 则被静默丢弃。`md-core::texfix` 在送进引擎前改写：
+    这些命令只保留内容（`\htmlStyle` 的 `color:` 会转成 `\textcolor`），`\url` 转成等宽的
+    `\texttt`（URL 里的 `_ # % &` 会转义），`\includegraphics` 留 1em 见方的不可见占位，
+    `\tag` 交给引擎画（行内公式仍会报错——与上游 KaTeX 一致）。
+    `\newcommand` / `\renewcommand` 一律改写成等价的 `\def` 形式（引擎对这两种命令的
+    零参/带参形式支持不全）。
+11. 与上游 KaTeX 一样**不支持**：`\sideset`、`\label`、`\eqnarray`、`\cancelto`、`\resizebox`、
+    `\mbox`、`\overarc`、`\definecolor`；`\ce` / `\pu` 属 mhchem 扩展包，需额外实现。
 
 ## License
 

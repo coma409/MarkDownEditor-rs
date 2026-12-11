@@ -23,6 +23,12 @@ fn css_color(fg: (u8, u8, u8)) -> String {
     format!("rgb({},{},{})", fg.0, fg.1, fg.2)
 }
 
+/// 公式进入引擎前的统一准备：实体解码 + 已知缺陷改写（见 [`crate::texfix`]）。
+fn prepare(tex: &str) -> String {
+    let decoded = decode_entities(tex.trim());
+    crate::texfix::rewrite(&decoded)
+}
+
 
 /// 解码公式里的 HTML 实体。
 ///
@@ -140,57 +146,65 @@ struct Raster {
 /// 而 KaTeX 字体里没有 CJK 字形，所以 `$\text{中文}$` 这类公式会排出一片空白。
 /// 这里把系统字体也加进同一个库：usvg 0.50 在缺失字形时会**逐字形回退**
 /// （见 `usvg::text::FontResolver::select_fallback`），中文就由微软雅黑之类的字体补上。
-fn svg_options() -> &'static usvg::Options<'static> {
-    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-    OPTIONS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        for file in katex_native::FONTS {
-            db.push_face_info(usvg::fontdb::FaceInfo {
-                id: usvg::fontdb::ID::dummy(),
-                source: usvg::fontdb::Source::Binary(Arc::new(file.data)),
-                index: 0,
-                families: vec![(
-                    file.font.family.name().to_owned(),
-                    usvg::fontdb::Language::English_UnitedStates,
-                )],
-                post_script_name: file.postscript_name(),
-                style: if file.font.italic {
-                    usvg::fontdb::Style::Italic
-                } else {
-                    usvg::fontdb::Style::Normal
-                },
-                weight: if file.font.bold {
-                    usvg::fontdb::Weight::BOLD
-                } else {
-                    usvg::fontdb::Weight::NORMAL
-                },
-                stretch: usvg::fontdb::Stretch::Normal,
-                monospaced: false,
-            });
-        }
-        // 系统字体（CJK 兜底）：`C:\Windows\Fonts` 扫一次，结果常驻
-        db.load_system_fonts();
-        usvg::Options {
-            fontdb: Arc::new(db),
-            ..usvg::Options::default()
-        }
+/// 公式光栅化用的字体解析器：KaTeX 自带字体 + 系统字体（CJK 兜底）。
+///
+/// usvg 0.51 起字体不再挂在 `Options.fontdb` 上，而是作为 `Resolvers.font` 传入。
+fn font_resolver() -> &'static usvg::FontdbResolver {
+    static RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    RESOLVER.get_or_init(|| {
+        usvg::FontdbResolver::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            for file in katex_native::FONTS {
+                db.push_face_info(usvg::fontdb::FaceInfo {
+                    id: usvg::fontdb::ID::dummy(),
+                    source: usvg::fontdb::Source::Binary(Arc::new(file.data)),
+                    index: 0,
+                    families: vec![(
+                        file.font.family.name().to_owned(),
+                        usvg::fontdb::Language::English_UnitedStates,
+                    )],
+                    post_script_name: file.postscript_name(),
+                    style: if file.font.italic {
+                        usvg::fontdb::Style::Italic
+                    } else {
+                        usvg::fontdb::Style::Normal
+                    },
+                    weight: if file.font.bold {
+                        usvg::fontdb::Weight::BOLD
+                    } else {
+                        usvg::fontdb::Weight::NORMAL
+                    },
+                    stretch: usvg::fontdb::Stretch::Normal,
+                    monospaced: false,
+                });
+            }
+            // 系统字体（CJK 兜底）：`C:\Windows\Fonts` 扫一次，结果常驻
+            db.load_system_fonts();
+            db
+        })
     })
 }
 
+fn svg_options() -> usvg::Options {
+    usvg::Options::default()
+}
+
+fn svg_resolvers() -> usvg::Resolvers<'static> {
+    usvg::Resolvers {
+        font: font_resolver(),
+        ..usvg::Resolvers::default()
+    }
+}
+
 /// 公式 → 位图（等价于 `katex_native::raster::rasterize`，但带系统字体回退）。
+///
+/// **公式编号（`\tag`）要保留**：`katex-native` 的 `rasterize` 会把 `tag` 清掉再出图
+/// （它按「单行文字」输出，编号会撑宽基线），我们这里若照抄就表现为「`\tag{1}` 静默消失」。
+/// 改成按允许编号的方式出 SVG：`to_svg` 会在公式后留 1em 再画编号，与 KaTeX 的行内表现一致。
 fn rasterize(laid_out: &Layout, px_per_em: f64, fg: (u8, u8, u8)) -> Option<Raster> {
     let css = css_color(fg);
-    // 与 katex-native 的做法一致：编号（tag）不参与正文位图
-    let source = if laid_out.tag.is_some() {
-        let body = Layout {
-            tag: None,
-            ..laid_out.clone()
-        };
-        katex_native::svg::to_svg(&body, px_per_em, &css)
-    } else {
-        katex_native::svg::to_svg(laid_out, px_per_em, &css)
-    };
-    let tree = usvg::Tree::from_str(&source, svg_options()).ok()?;
+    let source = katex_native::svg::to_svg(laid_out, px_per_em, &css);
+    let tree = usvg::Tree::from_str(&source, &svg_options(), &svg_resolvers()).ok()?;
     let size = tree.size().to_int_size();
     let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
@@ -214,7 +228,7 @@ fn rasterize(laid_out: &Layout, px_per_em: f64, fg: (u8, u8, u8)) -> Option<Rast
 /// * `px_per_em` —— 1em 对应多少像素（一般取当前字号的像素值）
 /// * `fg` —— 未被 `\color` 覆盖时的文字颜色
 pub fn render(tex: &str, display: bool, px_per_em: f64, fg: (u8, u8, u8)) -> Result<Bitmap, String> {
-    let tex = decode_entities(tex.trim());
+    let tex = prepare(tex);
     if tex.is_empty() {
         return Err("空公式".to_string());
     }
@@ -240,7 +254,7 @@ pub fn svg(
     fg: (u8, u8, u8),
     block_width_em: f64,
 ) -> Result<String, String> {
-    let tex = decode_entities(tex.trim());
+    let tex = prepare(tex);
     if tex.is_empty() {
         return Err("空公式".to_string());
     }
@@ -255,7 +269,7 @@ pub fn svg(
 
 /// 公式的排版尺寸（em）：(宽, 基线以上高度, 基线以下深度)。
 pub fn measure(tex: &str, display: bool) -> Option<(f64, f64, f64)> {
-    let tex = decode_entities(tex.trim());
+    let tex = prepare(tex);
     let laid_out = layout(context(), &tex, display).ok()?;
     Some((laid_out.width, laid_out.height, laid_out.depth))
 }

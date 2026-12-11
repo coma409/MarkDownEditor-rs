@@ -10,7 +10,7 @@ repository = "https://github.com/coma409/MarkDownEditor-rs"
 
 [workspace.dependencies]
 # Markdown 解析（替代 marked）
-comrak = "1.3"
+comrak = "1.4"
 # 数学公式（替代 KaTeX/JS）：katex-rs 版式引擎 + 原生位图/SVG 输出
 katex-native = { version = "0.1", features = ["raster"] }
 # 图表（替代 mermaid / Java PlantUML）
@@ -27,7 +27,7 @@ syntect = { version = "5.3", default-features = false, features = [
     "html",
 ] }
 # SVG 光栅化（把图表/公式 SVG 画成像素喂给 egui）
-resvg = { version = "0.50", default-features = false, features = [
+resvg = { version = "0.51", default-features = false, features = [
     "text",
     "system-fonts",
     "raster-images",

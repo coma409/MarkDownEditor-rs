@@ -21,6 +21,7 @@ pub mod html;
 pub mod markdown;
 pub mod mathimg;
 pub mod search;
+pub mod texfix;
 pub mod theme;
 
 pub use ast::{Align, Block, Cell, Inline, ListItem, code_lang, inlines_text};
