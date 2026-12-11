@@ -2,9 +2,18 @@
 //!
 //! 对照旧实现：旧版把 ```plantuml``` 交给 `java -jar plantuml.jar -pipe -tsvg`（还要
 //! Graphviz 的 dot.exe），把 ```mermaid``` 交给浏览器里的 mermaid.js。
-//! 现在前两者是纯 Rust（`plantuml-core`、`mermaid-svg`），XY 坐标图表则由本仓库的
-//! [`crate::chart`] 模块自实现（官方 PlantUML 直到 1.2026.0 才有 chart 图，纯 Rust 的
-//! 重实现尚未跟进），三者都产出 SVG 后用 `resvg` 光栅化。
+//! 现在三者都是纯 Rust（`plantuml-core`、`mermaid-svg`、本仓库的 [`crate::chart`]），
+//! 都产出 SVG 后用 `resvg` 光栅化。
+//!
+//! # XY 图表的两条路
+//!
+//! | 写法 | 引擎 |
+//! |---|---|
+//! | ` ```xychart ` / ` ```chart ` 里的 Mermaid 方言 | [`crate::chart`]（我们的实现：方言解析、函数采样、标签、图例换列） |
+//! | ` ```plantuml ` 里的 `@startchart`，或 ` ```chart ` 里写 PlantUML 方言 | `plantuml-core` 自带的 chart 引擎（0.6.0 起内置，对上游 fixtures 100% 达标） |
+//!
+//! 也就是说 PlantUML 那套（`bar`/`area`/`scatter`/`stackMode`/`annotation`/`v2-axis`/
+//! `orientation`/`pie`/`radar`）只保留 `plantuml-core` 一份实现，我们不再重复实现。
 
 use std::sync::{Arc, OnceLock};
 
@@ -91,8 +100,78 @@ pub fn render_svg_with_theme(
             // （函数采样、图例换列等），不再拦截 PlantUML 写法。
             plantuml_core::render(source).map_err(|err| format!("PlantUML 渲染失败：{err:?}"))
         }
-        DiagramKind::Chart => chart::render_svg(source, theme),
+        DiagramKind::Chart => {
+            // PlantUML 方言（`@startchart` / `h-axis` / `pie` …）交回 plantuml-core：
+            // 那套图表它有完整实现，我们只保留 Mermaid 方言与自己的扩展。
+            if is_plantuml_chart(source) {
+                let wrapped = plantuml_chart_source(source);
+                plantuml_core::render(&wrapped)
+                    .map_err(|err| format!("PlantUML 图表渲染失败：{err:?}"))
+            } else {
+                chart::render_svg(source, theme)
+            }
+        }
     }
+}
+
+/// 判断一段图表源码是不是 PlantUML 方言。
+///
+/// 判据只看**首行关键字**与包装行，不猜内容：`@startchart` / `h-axis` / `v-axis` /
+/// `v2-axis` / `a-axis` / `r-axis` / `pie` / `radar` / `stackMode` / `annotation` /
+/// `orientation` / `area` / `scatter`。
+pub fn is_plantuml_chart(source: &str) -> bool {
+    const KEYWORDS: [&str; 16] = [
+        "h-axis",
+        "haxis",
+        "v-axis",
+        "vaxis",
+        "v2-axis",
+        "a-axis",
+        "r-axis",
+        "pie",
+        "radar",
+        "stackmode",
+        "annotation",
+        "orientation",
+        "area",
+        "scatter",
+        "@startchart",
+        "startchart",
+    ];
+    // 扫**每一行**的首词：`stackMode` / `annotation` / `orientation` 这类语句常出现在中段，
+    // 只看前三行会漏掉，然后被我们的 Mermaid 解析器当成错误。
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(400)
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|word| word.to_ascii_lowercase())
+        .any(|word| KEYWORDS.contains(&word.as_str()))
+}
+
+/// 把 PlantUML 方言包成 `@startchart … @endchart`（已经是完整写法的原样返回）。
+fn plantuml_chart_source(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.contains("@startchart") || source.contains("@startuml") {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    std::borrow::Cow::Owned(format!("@startchart\n{source}\n@endchart\n"))
+}
+
+/// 渲染并返回**排版出的逻辑尺寸**——预览要在光栅化完成前拿它精确占位。
+pub fn render_svg_sized(
+    kind: DiagramKind,
+    source: &str,
+    theme: &Theme,
+) -> Result<(String, f32, f32), String> {
+    if kind == DiagramKind::Chart && !is_plantuml_chart(source) {
+        return chart::render_svg_sized(source, theme);
+    }
+    let svg = render_svg_with_theme(kind, source, theme)?;
+    let tree = usvg::Tree::from_str(&svg, &usvg_options(), &usvg_resolvers())
+        .map_err(|err| format!("SVG 解析失败：{err}"))?;
+    let size = tree.size();
+    Ok((svg, size.width().round(), size.height().round()))
 }
 
 pub(crate) fn font_db() -> &'static Arc<usvg::fontdb::Database> {

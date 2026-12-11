@@ -526,9 +526,10 @@ impl AssetCache {
 
     /// 图表 → 纹理 / 占位（**极坐标图异步**）。
     ///
-    /// 只有饼图/雷达走异步：它们排版 + 生成 SVG 只要 0.1–0.3 ms，而 resvg 光栅化要
-    /// 6–7 ms（@2x），放 UI 线程就是一次掉帧。占位尺寸来自**同步**跑完的排版结果，
-    /// 所以是精确值，结果回来不改块高。笛卡尔图仍同步（已被验收，不在此次范围）。
+    /// 只有**图表**（`xychart` / `chart` / `@startchart`）走异步：排版 + 生成 SVG 只要
+    /// 0.1–0.3 ms，而 resvg 光栅化要 6–7 ms（@2x），放 UI 线程就是一次掉帧。占位尺寸来自
+    /// **同步**跑完的排版结果（我们的内核直接给布局宽高，PlantUML 的图表从 SVG 头读），
+    /// 所以是精确值，结果回来不改块高。流程图/时序图仍同步（它们没有尺寸先验，异步会引起跳动）。
     pub fn diagram_async(
         &mut self,
         ctx: &egui::Context,
@@ -543,17 +544,18 @@ impl AssetCache {
             Some(Entry::Failed(err)) => return DiagramOutcome::Failed(err.clone()),
             None => {}
         }
-        // 是不是极坐标图（要异步）？排版很便宜，顺手算出精确尺寸
-        let polar = md_core::chart::syntax::parse(source)
-            .map(|spec| spec.chart_type())
-            .ok()
-            .filter(|chart_type| *chart_type != md_core::chart::model::ChartType::Cartesian);
-        if let Some(_chart_type) = polar {
+        // 图表一律异步（两种引擎都算得出精确尺寸）；其余图表种类同步
+        let is_chart = kind == DiagramKind::Chart || md_core::diagram::is_plantuml_chart(source);
+        if is_chart {
             if let Some(size) = self.pending_diagrams.get(&cache_key) {
                 return DiagramOutcome::Pending { size: *size };
             }
             // 同步排版拿到精确尺寸 + SVG（0.1–0.3 ms），再把它交给工作线程光栅化
-            match md_core::chart::render_svg_sized(source, &md_core::theme::Theme::default()) {
+            match md_core::diagram::render_svg_sized(
+                kind,
+                source,
+                &md_core::theme::Theme::default(),
+            ) {
                 Ok((svg, w, h)) => {
                     // `loaded()` 里 size = 位图宽 / ppp，而位图按 scale=ppp 光栅化，
                     // 所以返回后正好等于排版的逻辑宽高 —— 占位尺寸与最终完全一致
@@ -797,14 +799,44 @@ mod tests {
     }
 
     #[test]
-    fn cartesian_chart_stays_synchronous() {
+    fn chart_diagrams_are_async_in_both_engines() {
+        // Mermaid 方言（我们的内核）与 PlantUML 方言（plantuml-core）都是图表 → 都异步，
+        // 且都能给出精确占位尺寸
+        for (kind, source) in [
+            (
+                DiagramKind::Chart,
+                "xychart\nx-axis [A, B]\ny-axis 0 --> 10\nbar \"s\" [3, 7]\n",
+            ),
+            (
+                DiagramKind::Chart,
+                "pie \"组成\" [A: 1, B: 2]\n",
+            ),
+            (
+                DiagramKind::Plantuml,
+                "@startchart\nh-axis [A, B]\nv-axis 0 --> 10\nbar [1, 2]\n@endchart\n",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut cache = AssetCache::default();
+            match cache.diagram_async(&ctx, kind, source, 1.0) {
+                DiagramOutcome::Pending { size } => {
+                    assert!(size.x > 100.0 && size.y > 80.0, "占位尺寸应真实：{size:?}");
+                    assert!(cache.has_pending(), "应排进后台队列");
+                }
+                DiagramOutcome::Ready(_) => panic!("图表应走异步：{source}"),
+                DiagramOutcome::Failed(err) => panic!("不应失败：{err}（{source}）"),
+            }
+        }
+    }
+
+    #[test]
+    fn flowcharts_stay_synchronous() {
         let ctx = egui::Context::default();
         let mut cache = AssetCache::default();
-        let source = "xychart\nx-axis [A, B]\ny-axis 0 --> 10\nbar \"s\" [3, 7]\n";
-        // 笛卡尔图不在本次改造范围：应立刻返回纹理
-        match cache.diagram_async(&ctx, DiagramKind::Chart, source, 1.0) {
-            DiagramOutcome::Ready(loaded) => assert!(loaded.size.x > 100.0),
-            _ => panic!("笛卡尔图应同步返回"),
+        // 非图表（流程图）没有尺寸先验，保持同步
+        match cache.diagram_async(&ctx, DiagramKind::Mermaid, "flowchart TD\nA --> B\n", 1.0) {
+            DiagramOutcome::Ready(loaded) => assert!(loaded.size.x > 20.0),
+            _ => panic!("流程图应同步返回"),
         }
         assert!(!cache.has_pending());
     }

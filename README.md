@@ -34,7 +34,7 @@
 | 代码高亮 | `syntect`，按语言着色 |
 | Mermaid | `mermaid-svg`，纯 Rust 渲染成 SVG 再光栅化 |
 | PlantUML | `plantuml-core`，纯 Rust（**不需要 Java 和 Graphviz**） |
-| XY 坐标图表 | 自实现内核 `md-core::chart`：`xychart` / `chart` 代码块，柱/折线/面积/散点、类目轴与数值轴、坐标对、堆叠、横向、双轴、标注、自定义刻度、函数采样、数据点标签；另有**饼图/环形图**与**雷达图**（详见下文） |
+| XY 坐标图表 | 两种方言两条路：Mermaid 的 `xychart` 走自实现内核（类目/数值轴、柱/折线、坐标对、**函数采样**、数值标签、图例换列）；PlantUML 的 `@startchart` 交给 `plantuml-core`（面积/散点/堆叠/横向/双轴/标注/自定义刻度/饼图/环形图/雷达图） |
 | 图片 | 本地相对路径、绝对路径、`data:` URI 里的 base64 内嵌图 |
 | 表格 | 手绘等宽网格：列宽均分、同行等高、单元格垂直居中 |
 
@@ -68,8 +68,15 @@
 
 **XY 坐标图表**
 
-`md-core::chart` 是一套自实现的 XY 图表内核：骨架照 Mermaid 的分层（文法 → 模型 → 布局 → 绘制）
-与 d3 刻度算法，同时解析 PlantUML `@startchart` 的写法。两种写法都认：
+图表这块是「两种方言、两条实现」，不重复造轮子：
+
+| 写法 | 引擎 |
+|---|---|
+| `xychart` / `chart` 围栏里的 **Mermaid 方言** | 本仓库 `md-core::chart`（PlantUML 解析不了这个方言） |
+| `plantuml` 围栏里的 **`@startchart`**（或 `chart` 围栏里写 PlantUML 关键字） | `plantuml-core` 自带的 chart 引擎（0.6.0 起内置，对上游 fixtures 100% 达标） |
+
+自研内核只做 plantuml-core 给不了的事：Mermaid 方言、函数采样、数值/逐点标签、
+图例自动换列换行、跟随主题配色、异步光栅化。
 
 ````text
 ```xychart
@@ -83,101 +90,33 @@ legend right
 ````
 
 ````text
-```chart
+```plantuml
 @startchart
-h-axis "t" -10 --> 10
-v-axis "f(t)" -10 --> 50 spacing 10 grid
-line "Trajectory" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
+title 面积 / 折线
+h-axis [1, 2, 3, 4]
+v-axis "数值" 0 --> 20
+area "填充" [3, 7, 5, 9] #4caf50
+line "折线" [4, 8, 6, 10] #e74c3c
 @endchart
 ```
 ````
 
-- 轴：类目轴 `[a, b, c]` 或数值轴 `min --> max`
-  （数值轴支持 `spacing N` 自定义间距与 `ticks [0:"差", 100:"好"]` 自定义标签）
-- 序列：`bar` / `line` / `area` / `scatter`，可带名称（进图例）与颜色（`#rrggbb`、`#rgb` 或少量颜色名）
-- 数据：索引式 `[45, 62, 58]`、坐标对 `[(-10,0), (2,10)]`，或函数采样 `line (t, 0.5*t*t) samples 41`
-- 数值标签：`labels` 给每个点写数值，`[5 "峰值", 6]` 给单个点写自定义文字
-- 布局：`stackMode grouped|stacked`（柱与面积都支持堆叠）、`orientation horizontal` 横向、
-  副轴 `v2-axis` + 序列后缀 `v2`、标注 `annotation "峰值" at (Q4, 70) <<arrow>>`
+Mermaid 方言支持：
+
+- 轴：类目轴 `x-axis [甲, 乙]` 或数值轴 `x-axis "t" 0 --> 10`
+- 序列：`bar` / `line`，可带名称（进图例）与颜色（`#rrggbb` / `#rgb`）
+- 数据：索引式 `[45, 62, 58]`、坐标对 `[(2,10), (5,30)]`
+- **函数采样**：`line "sin(t)" (t, sin(t)) samples 121`（表达式由纯 Rust 求值，
+  支持 `+ - * / ^`、括号、`sin/cos/tan/sqrt/abs/exp/ln/log/floor/ceil/round`）
+- 数值标签：`labels` 写每点数值，`[5 "峰值", 6]` 写单点自定义文字
 - 其它：`title`、`grid`、`legend right|bottom`；范围含 0 时 x 轴自动落在零线上
 - 文字用真实字形测量（`fontdb` + `rustybuzz`，与光栅化同一套字体），中文标签不会被裁
-- 类目多到标签会挤在一起时自动抽稀（只省标签，刻度线全画）
+- 类目多到标签会挤在一起时自动抽稀；图例多了自动换列 / 换行
 
-**围栏怎么分工**：` ````xychart` / ` ````chart` 代码块走上面这套自研内核；
-` ````plantuml` 代码块里写 `@startchart` 则交给 `plantuml-core` 自己的 chart 引擎
-（它从 0.6.0 起内置 chart，且对上游 fixtures 100% 达标，保真度更贴近 Java 原版）。
-也就是说 PlantUML 写法的用户得到“上游一致”的输出，Mermaid 写法与扩展能力（函数采样、
-图例换列、异步光栅化、跟随主题配色）由自研内核提供。
-
-````text
-```xychart
-title 双轴 + 堆叠 + 标注
-x-axis [Q1, Q2, Q3, Q4]
-v-axis "营收（万）" 0 --> 100
-v2-axis "份额（%）" 0 --> 50
-stackMode stacked
-bar "产品A" [40, 55, 48, 62] #4a90d9
-bar "产品B" [30, 42, 55, 48] #e0632f
-line "份额" [18, 24, 31, 38] #e74c3c v2
-annotation "峰值" at (Q4, 62) <<arrow>>
-grid
-legend right
-```
-````
-
-**饼图 / 环形图 / 雷达图**
-
-同一套 `pie` / `radar` 语法（沿用 PlantUML `@startchart` 的写法），几何照它的
-`PieRenderer` / `RadarRenderer`：外半径 140、角度从 12 点起顺时针、雷达填充半透明、
-缺值画到圆心、环画在径向刻度上。
-
-````text
-```chart
-pie "空气组成" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent
-```
-````
-
-````text
-```chart
-pie "代码行数占比" donut 45%
-* Rust : 42000
-* TypeScript : 8000
-* 文档 : 3000
-labels percent
-```
-````
-
-````text
-```chart
-radar "本季" [82, 70, 91, 63, 78, 85] #4caf50
-radar "上季" [70, 65, 80, 70, 72, 66] #e0632f
-a-axis [性能, 易用, 稳定, 文档, 生态, 价格]
-r-axis 0 --> 100 spacing 25 circle
-legend right
-```
-````
-
-- 饼图：`labels` 写数值、`percent` 写占比、`donut [40%]` 画环形；名字**默认绕圈写**，
-  写了 `legend` 才收进图例（与 PlantUML 一致）；扇区文字按底色亮度自动选黑/白
-- 雷达图：`a-axis` 给角度类目（没写时取序列里的键），`r-axis` 给径向刻度，
-  `grid circle` 圆环 / 默认多边形环；序列名默认进图例（不写名字就分不清哪条是谁）
-- 极坐标图不能与 `bar`/`line`/`area`/`scatter` 混用，混写直接报错并给行号
-- **图例自动换列/换行**：右侧图例单列超过 10 行就再开一列（各项均分），底部图例按可用
-  宽度折行；画布会跟着变宽/变高，不会把图例裁掉
-
-## 性能
-
-大文件按块虚拟化，只排版和绘制视口附近的块；公式与图片在后台线程解码，
-占位尺寸取自排版结果/图片头，结果回来布局不跳。
-
-实测 `1.4 MB / 4.8 万行 / 18 462 块` 的笔记：
-
-| 指标 | 结果 |
-|---|---|
-| 滚动时每帧 | ≈ 2 ms（改造前 428 ms） |
-| 首帧 | 0.59 s（编辑器首次排版整篇文本） |
-| 公式密集屏（异步前/后） | 143 – 192 ms → 15.6 – 23.7 ms |
-| 25 张内嵌 base64 图片（2.9 MB 笔记） | 首帧 468 ms，之后中位 1.09 ms |
+PlantUML 方言（`plantuml` 围栏 + `@startchart`）请直接照上游文档写：`bar` / `line` /
+`area` / `scatter`、`stackMode grouped|stacked`、`v2-axis` 副轴、`annotation`、
+`orientation horizontal` 横向、`ticks [0:"差"]` 自定义刻度、`spacing N`、
+`pie`（含 `donut`）与 `radar`（`a-axis` / `r-axis`）。
 
 ## 构建与运行
 
@@ -203,7 +142,7 @@ crates/
 │   ├── ast.rs        Block / Inline 模型 + 内容指纹
 │   ├── mathimg.rs    TeX → 位图 / SVG
 │   ├── diagram.rs    Mermaid / PlantUML / XY 图表 → SVG → 位图
-│   ├── chart/        XY 坐标图表内核（语法 → 模型 → 刻度 → 布局 → SVG）
+│   ├── chart/        自研 XY 图表内核：Mermaid 方言 → 模型 → 刻度 → 布局 → SVG
 │   ├── image.rs      base64 `data:` URI → 位图
 │   ├── highlight.rs  syntect → 逐段彩色文本 / 内联样式 HTML
 │   ├── html.rs       自包含 HTML 导出
@@ -231,7 +170,7 @@ md-cli convert 笔记.md -o 笔记.html            # 导出自包含 HTML
 md-cli math "\int_0^1 x^2\,dx" --display -o f.svg
 md-cli diagram mermaid 图.mmd -o 图.png --scale 2
 md-cli diagram plantuml 图.puml -o 图.svg
-md-cli diagram chart 图.xychart -o 图.png      # XY 坐标图表（也吃 @startchart）
+md-cli diagram chart 图.xychart -o 图.png      # XY 图表（Mermaid 方言走自研，PlantUML 写法走 plantuml-core）
 ```
 
 ## 自检开关（开发用）
@@ -256,14 +195,16 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
    0.5 s 左右排版，之后正常。
 3. **网络图片不加载**：`http(s)` 图片显示占位与链接，不发起请求。
 4. `mermaid-svg` / `plantuml-core` 是纯 Rust 重实现，极冷门语法不支持时显示错误块（含源码），不崩溃。
-5. Mermaid / PlantUML 图表**同步**渲染（尺寸无法预知）；XY 图表里**饼图与雷达图异步**
-   光栅化（排版同步跑完，占位尺寸精确，不会引起布局跳动），笛卡尔图仍同步。
-   公式与图片是异步的。
-6. XY 坐标图表已支持 `bar`/`line`/`area`/`scatter`、类目与数值轴、坐标对、堆叠、横向、双轴、
-   标注、自定义刻度、函数采样、数值标签，以及饼图/环形图与雷达图；
+5. Mermaid / PlantUML 的流程图、时序图等**同步**渲染（尺寸无法预知）；**所有 XY 图表**
+   （两种引擎都算得出精确尺寸）**异步**光栅化：先按排版尺寸占位，位图回来后不改块高。
+   公式与图片也是异步的。
+6. 自研图表内核只做 **Mermaid 方言**：`area` / `scatter` / `stackMode` / `annotation` /
+   `v2-axis` / `orientation` / `pie` / `radar` / `ticks` 这些 PlantUML 写法会明确提示
+   「请放进 `plantuml` 围栏」（由 plantuml-core 渲染），不会两种引擎同时"尽力猜"。
    函数采样只支持一元表达式（`+ - * / ^`、括号、`sin/cos/tan/sqrt/abs/exp/ln/log/floor/ceil/round`）。
-7. 饼图/雷达图的弧线用多边形逼近（每 1° 一个点），不是 SVG 的 `A` 命令——肉眼无差，
-   但导出后在矢量软件里放极大能看出折线。
+7. `plantuml-core` 0.6 的 chart 语法有少数细节与上游文档不同：`r-axis` 不认 `circle`、
+   `pie` 的选项（`donut` / `labels` / `percent`）要写在 `pie` 那一行（写在列表项之后会报错）、
+   同一张图的序列必须统一用索引式或统一用坐标对。这些都已写进 `assets/samples/demo.md` 的样例。
 8. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
 9. 超宽的单行内容（超长公式、超长代码行）不折断。
 10. **公式的 HTML 专属命令做「降级渲染」**：`katex-rs` 0.4 / `katex-native` 0.1.1 会把

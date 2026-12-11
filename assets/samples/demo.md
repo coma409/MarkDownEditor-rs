@@ -123,9 +123,17 @@ Document --> Renderer
 @enduml
 ```
 
-## 七、XY 坐标图表（自实现内核，两种写法都认）
+## 七、XY 坐标图表
 
-Mermaid 写法（类目轴 + 柱 + 折线 + 图例）：
+两种写法、两条实现：
+
+- `xychart` / `chart` 围栏里的 **Mermaid 方言** 走本仓库自实现的内核（PlantUML 解析不了它）；
+- `plantuml` 围栏里的 **`@startchart`**（或 `chart` 围栏里写 PlantUML 关键字）交给 `plantuml-core`
+  自带的 chart 引擎——那套能力它已完整实现，我们不再重复实现。
+
+### 7.1 Mermaid 方言（自实现内核）
+
+类目轴 + 柱 + 折线 + 图例：
 
 ```xychart
 title 季度营收与目标（万元）
@@ -136,16 +144,14 @@ line "目标" [50, 55, 60, 65] #e74c3c
 legend right
 ```
 
-PlantUML `@startchart` 写法（数值轴 + 坐标对 + 网格 + 间距刻度）：
+数值轴 + 坐标对：
 
-```chart
-@startchart
-title f(t) 采样点
-h-axis "t" -10 --> 10
-v-axis "f(t)" -10 --> 50 spacing 10 grid
-line "Trajectory" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
-legend right
-@endchart
+```xychart
+title 采样点
+x-axis "t" -10 --> 10
+y-axis "f(t)" -10 --> 50
+line "轨迹" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
+grid
 ```
 
 负值与零线（x 轴自动落在零线上）：
@@ -154,64 +160,6 @@ legend right
 x-axis [一月, 二月, 三月, 四月]
 y-axis "盈亏" -20 --> 20
 bar "盈亏" [12, -8, 5, -15]
-grid
-```
-
-面积图 + 折线 + 散点标记（三种标记形状）：
-
-```xychart
-title 面积 / 折线 / 散点
-x-axis "t" 0 --> 10
-y-axis "数值" 0 --> 20
-area "填充" [3, 7, 5, 9, 6, 10] #4caf50
-line "折线" [4, 8, 6, 10, 7, 11] #e74c3c
-scatter "三角" [(1,12), (4,14), (7,15)] <<triangle>> #8e44ad
-scatter "方块" [(2,3), (6,5)] <<square>> #f1c40f
-legend right
-```
-
-堆叠柱（`stackMode stacked`）：
-
-```xychart
-title 堆叠柱
-x-axis [Q1, Q2, Q3, Q4]
-y-axis "营收" 0 --> 200
-stackMode stacked
-bar "产品A" [40, 55, 48, 62] #4a90d9
-bar "产品B" [30, 42, 55, 48] #e0632f
-bar "产品C" [20, 25, 30, 35] #4caf50
-legend right
-```
-
-横向条形图（`orientation horizontal`）：
-
-```xychart horizontal
-title 横向条形图
-x-axis [华东, 华南, 华北, 西部]
-y-axis "销售额（万元）" 0 --> 120
-bar "本年" [95, 78, 62, 41] #3498db
-```
-
-双轴（柱=营收走主轴，线=份额走副轴）+ 标注：
-
-```xychart
-title 双轴与标注
-x-axis [Q1, Q2, Q3, Q4]
-v-axis "营收（万）" 0 --> 100
-v2-axis "份额（%）" 0 --> 50
-bar "营收" [45, 62, 58, 70] #3498db
-line "份额" [18, 24, 31, 38] #e74c3c v2
-annotation "峰值" at (Q4, 70) <<arrow>>
-legend right
-```
-
-自定义刻度标签（`ticks [值:"标签"]`）：
-
-```xychart
-title 自定义刻度
-x-axis [差, 中, 良, 优]
-v-axis "评分" 0 --> 100 ticks [0:"0分", 50:"50分", 100:"100分"]
-bar "各档人数" [12, 38, 42, 20] #9c6ade
 grid
 ```
 
@@ -238,33 +186,6 @@ line "目标" [50 "低", 55 "中", 60 "偏高", 65] #e74c3c labels
 legend right
 ```
 
-饼图（名字默认绕圈写，扇区里可写数值与占比）：
-
-```chart
-pie "空气组成" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent
-```
-
-环形图（`donut` 可带内孔比例）+ 列表式数据：
-
-```chart
-pie "代码行数占比" donut 45%
-* Rust : 42000
-* TypeScript : 8000
-* 文档 : 3000
-* 其它 : 2000
-labels percent
-```
-
-雷达图（`a-axis` 角度类目、`r-axis` 径向刻度、`circle` 圆环网格）：
-
-```chart
-title 能力对比
-radar "本季" [82, 70, 91, 63, 78, 85] #4caf50
-radar "上季" [70, 65, 80, 70, 72, 66] #e0632f
-a-axis [性能, 易用, 稳定, 文档, 生态, 价格]
-r-axis 0 --> 100 spacing 25 circle
-```
-
 图例多了会自动换列 / 换行（这里 14 条序列、右侧图例排成两列）：
 
 ```xychart
@@ -286,6 +207,120 @@ line "系列12" [65, 75, 85]
 line "系列13" [70, 80, 90]
 line "系列14" [75, 85, 95]
 legend right
+```
+
+### 7.2 PlantUML 方言（`@startchart`，由 plantuml-core 渲染）
+
+面积 + 折线（索引式数据）：
+
+```plantuml
+@startchart
+title 面积 / 折线
+h-axis [1, 2, 3, 4, 5, 6]
+v-axis "数值" 0 --> 20
+area "填充" [3, 7, 5, 9, 6, 10] #4caf50
+line "折线" [4, 8, 6, 10, 7, 11] #e74c3c
+@endchart
+```
+
+散点（坐标对数据——PlantUML 要求同一张图的序列数据格式一致，所以坐标对要单独一张）：
+
+```plantuml
+@startchart
+title 散点
+h-axis "t" 0 --> 10
+v-axis "y" 0 --> 20
+scatter "采样" [(1,12), (4,14), (7,15)] #8e44ad
+@endchart
+```
+
+堆叠柱（`stackMode stacked`）：
+
+```plantuml
+@startchart
+title 堆叠柱
+h-axis [Q1, Q2, Q3, Q4]
+v-axis "营收" 0 --> 200
+stackMode stacked
+bar "产品A" [40, 55, 48, 62] #4a90d9
+bar "产品B" [30, 42, 55, 48] #e0632f
+bar "产品C" [20, 25, 30, 35] #4caf50
+@endchart
+```
+
+横向条形图（`orientation horizontal`）：
+
+```plantuml
+@startchart
+orientation horizontal
+title 横向条形图
+h-axis [华东, 华南, 华北, 西部]
+v-axis "销售额（万元）" 0 --> 120
+bar "本年" [95, 78, 62, 41] #3498db
+@endchart
+```
+
+双轴（柱走主轴、线走副轴）+ 标注：
+
+```plantuml
+@startchart
+title 双轴与标注
+h-axis [Q1, Q2, Q3, Q4]
+v-axis "营收（万）" 0 --> 100
+v2-axis "份额（%）" 0 --> 50
+bar "营收" [45, 62, 58, 70] #3498db
+line "份额" [18, 24, 31, 38] #e74c3c v2
+annotation "峰值" at (Q4, 70) <<arrow>>
+@endchart
+```
+
+自定义刻度标签（`ticks [值:"标签"]`）：
+
+```plantuml
+@startchart
+h-axis [差, 中, 良, 优]
+v-axis "评分" 0 --> 100 ticks [0:"0分", 50:"50分", 100:"100分"]
+bar "各档人数" [12, 38, 42, 20] #9c6ade
+@endchart
+```
+
+饼图（扇区里可写数值与占比）：
+
+```plantuml
+@startchart
+pie "空气组成" [Nitrogen: 78, Oxygen: 21, Argon: 1] labels percent
+@endchart
+```
+
+环形图（`donut` 带内孔比例）：
+
+```plantuml
+@startchart
+pie "代码行数占比" [Rust: 42000, TypeScript: 8000, 文档: 3000, 其它: 2000] donut 45% labels percent
+@endchart
+```
+
+列表式数据（`pie "名"` 换行后写 `* 名称 : 值`）：
+
+```plantuml
+@startchart
+pie "语言占比"
+* Rust : 42000
+* TypeScript : 8000
+* 其它 : 2000
+@endchart
+```
+
+雷达图（`a-axis` 角度类目、`r-axis` 径向刻度）：
+
+```plantuml
+@startchart
+title 能力对比
+radar "本季" [82, 70, 91, 63, 78, 85] #4caf50
+radar "上季" [70, 65, 80, 70, 72, 66] #e0632f
+a-axis [性能, 易用, 稳定, 文档, 生态, 价格]
+r-axis 0 --> 100 spacing 25
+@endchart
 ```
 
 ## 八、中文排版
