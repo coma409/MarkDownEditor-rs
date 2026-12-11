@@ -36,6 +36,11 @@ pub fn rewrite(tex: &str) -> String {
             || tex.contains("\\includegraphics")
             || tex.contains("\\newcommand")
             || tex.contains("\\renewcommand")
+            || tex.contains("\\par")
+            || tex.contains("\\makeatletter")
+            || tex.contains("\\makeatother")
+            || tex.contains("\\cline")
+            || tex.contains("\\multicolumn")
     ) {
         return tex.to_string();
     }
@@ -60,12 +65,29 @@ pub fn rewrite(tex: &str) -> String {
         let after_name = name_end;
 
         match name.as_str() {
-            "htmlId" | "htmlClass" => {
+            "htmlId" | "htmlClass" | "htmlData" => {
                 // {属性}{内容} → {内容}
                 if let Some((_, next)) = take_group(&chars, after_name) {
                     if let Some((content, next2)) = take_group(&chars, next) {
                         out.push_str(&format!("{{{}}}", content));
                         index = next2;
+                        continue;
+                    }
+                }
+            }
+            "html" => {
+                // {任意 HTML} → 去掉标签后剩下的文字
+                //
+                // 上游 KaTeX 根本没有 `\html` 这个命令（只有 `\htmlId` / `\htmlClass` /
+                // `\htmlStyle` / `\htmlData`），这里是我们的降级：内容里若带标签，
+                // 只留文字——原生排版没有 HTML 概念，但把整段命令名画出来更没意义。
+                //
+                // `\html@mathml{…}{…}` 是 KaTeX 内部宏，不能当 `\html` 处理：
+                // 命令名后面紧跟 `@` 时原样放行。
+                if !matches!(chars.get(after_name), Some('@') | Some('*')) {
+                    if let Some((content, next)) = take_group(&chars, after_name) {
+                        out.push_str(&format!("{{{}}}", strip_tags(&content)));
+                        index = next;
                         continue;
                     }
                 }
@@ -127,6 +149,48 @@ pub fn rewrite(tex: &str) -> String {
                     out.push_str(&replacement);
                     index = next;
                     continue;
+                }
+            }
+            // `\par`：TeX 的段落分隔。公式里没有段落，降级成一个词间空格。
+            //
+            // 上游 KaTeX 同样不实现它（`\par` 只作为 `\parallel` 的前缀出现在源码里），
+            // 所以这里不是"追平"，而是让 `a \par b` 这类从 LaTeX 粘来的写法能出图。
+            "par" => {
+                out.push_str("\\ ");
+                // 顺手吞掉后面的空白：不然 `a \par b` 会变成两个空格
+                let mut cursor = after_name;
+                while cursor < chars.len() && chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                index = cursor;
+                continue;
+            }
+            // `\makeatletter` / `\makeatother`：切换 `@` 的字母类别，只影响宏名解析。
+            // KaTeX 不实现；我们的宏改写（`\newcommand` → `\def`）也不依赖它，直接吞掉。
+            "makeatletter" | "makeatother" => {
+                index = after_name;
+                continue;
+            }
+            // `\cline{a-b}`：表格里某一列范围的上横线。原生排版没有"部分列"的概念，
+            // 降级成整行横线 `\hline`（位置对、跨度近似）。
+            "cline" => {
+                if let Some((_, next)) = take_group(&chars, after_name) {
+                    out.push_str("\\hline");
+                    index = next;
+                    continue;
+                }
+            }
+            // `\multicolumn{n}{对齐}{内容}`：合并 n 列。原生排版没有跨列单元格，
+            // 只保留内容（列数按 1 处理），至少文字不会丢。
+            "multicolumn" => {
+                if let Some((_, next)) = take_group(&chars, after_name) {
+                    if let Some((_, next2)) = take_group(&chars, next) {
+                        if let Some((content, next3)) = take_group(&chars, next2) {
+                            out.push_str(&format!("{{{content}}}"));
+                            index = next3;
+                            continue;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -197,6 +261,27 @@ fn escape_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// 去掉 HTML 标签，只留文字（`\html{<b>x</b>}` → `x`）。
+///
+/// 只处理尖括号标签与最常见的实体；其余原样保留——这里的目标是"别把标签当公式画出来"，
+/// 不是实现一个 HTML 解析器。
+fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if in_tag => {}
+            _ => out.push(ch),
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
 }
 
 /// 从 CSS 片段里取 `color: xxx;` 的色值（`\htmlStyle{color:red;}{…}`）。
@@ -345,5 +430,33 @@ mod tests {
         // 缺参数：原样保留，交给引擎报有意义的错
         assert_eq!(rewrite(r"\htmlId{only-one}"), r"\htmlId{only-one}");
         assert_eq!(rewrite(r"\newcommand{\R}"), r"\newcommand{\R}");
+    }
+
+    #[test]
+    fn latex_only_commands_degrade() {
+        // 这五条上游 KaTeX 都不实现，这里做等价降级（详见模块注释）
+        assert_eq!(rewrite(r"a \par b"), r"a \ b");
+        assert_eq!(rewrite(r"\makeatletter\def\a{b}\makeatother"), r"\def\a{b}");
+        assert_eq!(
+            rewrite(r"\begin{array}{cc} a & b \\ \cline{1-1} c & d \end{array}"),
+            r"\begin{array}{cc} a & b \\ \hline c & d \end{array}"
+        );
+        assert_eq!(
+            rewrite(r"\begin{array}{cc}\multicolumn{2}{c}{x}\end{array}"),
+            r"\begin{array}{cc}{x}\end{array}"
+        );
+        // `\html` 去标签留文字；`\html@mathml` 是 KaTeX 内部宏，不能碰
+        assert_eq!(rewrite(r"\html{<b>x</b>}"), r"{x}");
+        assert_eq!(rewrite(r"\html{a &amp; b}"), r"{a & b}");
+        assert_eq!(rewrite(r"\html@mathml{a}{b}"), r"\html@mathml{a}{b}");
+        // 名字前缀相同的命令不能被误改
+        assert_eq!(rewrite(r"a \parallel b"), r"a \parallel b");
+        assert_eq!(rewrite(r"\partial x"), r"\partial x");
+    }
+
+    #[test]
+    fn html_data_keeps_its_content() {
+        // `\htmlData` 上游有，之前漏在规则外
+        assert_eq!(rewrite(r"\htmlData{a=1}{x}"), r"{x}");
     }
 }

@@ -247,7 +247,18 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
     `\tag` 交给引擎画（行内公式仍会报错——与上游 KaTeX 一致）。
     `\newcommand` / `\renewcommand` 一律改写成等价的 `\def` 形式（引擎对这两种命令的
     零参/带参形式支持不全）。
-11. 与上游 KaTeX 一样**不支持**：`\sideset`、`\label`、`\eqnarray`、`\cancelto`、`\resizebox`、
+11. **比上游多做的降级**（这几条 KaTeX 0.19.1 的 `src/` 里根本没有实现，我们让它们出图）：
+
+    | 写法 | 处理 | 说明 |
+    |---|---|---|
+    | `\par` | 换成词间空格 | TeX 的段落分隔，公式里没有段落 |
+    | `\makeatletter` / `\makeatother` | 吞掉 | 只影响宏名里 `@` 的类别，与渲染无关 |
+    | `\cline{a-b}` | 换成 `\hline` | 位置对、跨度按整行近似 |
+    | `\multicolumn{n}{对齐}{内容}` | 只留 `{内容}` | 原生排版没有跨列单元格 |
+    | `\html{…}` | 去掉标签留文字 | 上游只有 `\htmlId`/`\htmlClass`/`\htmlStyle`/`\htmlData` |
+    | `\htmlData{…}{…}` | 只留内容 | 上游有，之前漏在规则外 |
+
+12. 与上游 KaTeX 一样**不支持**：`\sideset`、`\label`、`\eqnarray`、`\cancelto`、`\resizebox`、
     `\mbox`、`\overarc`、`\definecolor`；`\ce` / `\pu` 属 mhchem 扩展包，需额外实现。
 
 ## License
