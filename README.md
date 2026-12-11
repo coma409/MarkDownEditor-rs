@@ -34,6 +34,7 @@
 | 代码高亮 | `syntect`，按语言着色 |
 | Mermaid | `mermaid-svg`，纯 Rust 渲染成 SVG 再光栅化 |
 | PlantUML | `plantuml-core`，纯 Rust（**不需要 Java 和 Graphviz**） |
+| XY 坐标图表 | 自实现内核 `md-core::chart`：`xychart` / `chart` 代码块，柱/折线/面积/散点、类目轴与数值轴、坐标对、堆叠、横向、双轴、标注、自定义刻度、函数采样（详见下文） |
 | 图片 | 本地相对路径、绝对路径、`data:` URI 里的 base64 内嵌图 |
 | 表格 | 手绘等宽网格：列宽均分、同行等高、单元格垂直居中 |
 
@@ -62,10 +63,64 @@
 
 **导出**
 
-- 自包含 HTML：公式内联 SVG、代码内联着色、Mermaid/PlantUML 内联 SVG、
+- 自包含 HTML：公式内联 SVG、代码内联着色、Mermaid/PlantUML/XY 图表内联 SVG、
   KaTeX 字体以 base64 内嵌，单文件即可分享
 
-**性能**
+**XY 坐标图表**
+
+PlantUML 直到 1.2026.0 才有 chart 图，`plantuml-core` 尚未跟进；Mermaid 的 `xychart-beta`
+也不在 `mermaid-svg` 能力内（两者实测都只画出「语法错误」框）。所以在 `md-core::chart`
+里自实现了一套：骨架照 Mermaid 的分层（文法 → 模型 → 布局 → 绘制）与 d3 刻度算法，
+再把 PlantUML `@startchart` 的写法解析成同一套模型。两种写法都认：
+
+````text
+```xychart
+title 季度营收
+x-axis "季度" [Q1, Q2, Q3, Q4]
+y-axis "金额" 0 --> 100
+bar "营收" [45, 62, 58, 70] #3498db
+line "目标" [50, 55, 60, 65] #e74c3c
+legend right
+```
+````
+
+````text
+```chart
+@startchart
+h-axis "t" -10 --> 10
+v-axis "f(t)" -10 --> 50 spacing 10 grid
+line "Trajectory" [(-10,0), (2,10), (5,30), (8,45), (10,50)] #3498db
+@endchart
+```
+````
+
+- 轴：类目轴 `[a, b, c]` 或数值轴 `min --> max`
+  （数值轴支持 `spacing N` 自定义间距与 `ticks [0:"差", 100:"好"]` 自定义标签）
+- 序列：`bar` / `line` / `area` / `scatter`，可带名称（进图例）与颜色（`#rrggbb`、`#rgb` 或少量颜色名）
+- 数据：索引式 `[45, 62, 58]`、坐标对 `[(-10,0), (2,10)]`，或函数采样 `line (t, 0.5*t*t) samples 41`
+- 布局：`stackMode grouped|stacked`（柱与面积都支持堆叠）、`orientation horizontal` 横向、
+  副轴 `v2-axis` + 序列后缀 `v2`、标注 `annotation "峰值" at (Q4, 70) <<arrow>>`
+- 其它：`title`、`grid`、`legend right|bottom`；范围含 0 时 x 轴自动落在零线上
+- 文字用真实字形测量（`fontdb` + `rustybuzz`，与光栅化同一套字体），中文标签不会被裁
+- 类目多到标签会挤在一起时自动抽稀（只省标签，刻度线全画）
+
+````text
+```xychart
+title 双轴 + 堆叠 + 标注
+x-axis [Q1, Q2, Q3, Q4]
+v-axis "营收（万）" 0 --> 100
+v2-axis "份额（%）" 0 --> 50
+stackMode stacked
+bar "产品A" [40, 55, 48, 62] #4a90d9
+bar "产品B" [30, 42, 55, 48] #e0632f
+line "份额" [18, 24, 31, 38] #e74c3c v2
+annotation "峰值" at (Q4, 62) <<arrow>>
+grid
+legend right
+```
+````
+
+## 性能
 
 大文件按块虚拟化，只排版和绘制视口附近的块；公式与图片在后台线程解码，
 占位尺寸取自排版结果/图片头，结果回来布局不跳。
@@ -102,7 +157,8 @@ crates/
 │   ├── markdown.rs   comrak → 自有 AST（含源码行号）
 │   ├── ast.rs        Block / Inline 模型 + 内容指纹
 │   ├── mathimg.rs    TeX → 位图 / SVG
-│   ├── diagram.rs    Mermaid / PlantUML → SVG → 位图
+│   ├── diagram.rs    Mermaid / PlantUML / XY 图表 → SVG → 位图
+│   ├── chart/        XY 坐标图表内核（语法 → 模型 → 刻度 → 布局 → SVG）
 │   ├── image.rs      base64 `data:` URI → 位图
 │   ├── highlight.rs  syntect → 逐段彩色文本 / 内联样式 HTML
 │   ├── html.rs       自包含 HTML 导出
@@ -121,7 +177,7 @@ crates/
 ```
 
 依赖全部为纯 Rust（无 C/C++ 构建步骤）：`comrak`、`katex-native`、`mermaid-svg`、
-`plantuml-core`、`syntect`、`resvg`、`image`、`regex`、`base64`、`eframe`、`rfd`。
+`plantuml-core`、`rustybuzz`、`syntect`、`resvg`、`image`、`regex`、`base64`、`eframe`、`rfd`。
 
 ## 命令行工具
 
@@ -130,6 +186,7 @@ md-cli convert 笔记.md -o 笔记.html            # 导出自包含 HTML
 md-cli math "\int_0^1 x^2\,dx" --display -o f.svg
 md-cli diagram mermaid 图.mmd -o 图.png --scale 2
 md-cli diagram plantuml 图.puml -o 图.svg
+md-cli diagram chart 图.xychart -o 图.png      # XY 坐标图表（也吃 @startchart）
 ```
 
 ## 自检开关（开发用）
@@ -154,10 +211,12 @@ md-app 笔记.md --sim-edit 20                 # 第 20 帧插入一段文字（
    0.5 s 左右排版，之后正常。
 3. **网络图片不加载**：`http(s)` 图片显示占位与链接，不发起请求。
 4. `mermaid-svg` / `plantuml-core` 是纯 Rust 重实现，极冷门语法不支持时显示错误块（含源码），不崩溃。
-5. 图表（Mermaid/PlantUML）**同步**渲染（尺寸无法预知，异步会引起布局跳动）；
+5. 图表（Mermaid/PlantUML/XY 图表）**同步**渲染（尺寸无法预知，异步会引起布局跳动）；
    公式与图片是异步的。
-6. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
-7. 超宽的单行内容（超长公式、超长代码行）不折断。
+6. XY 坐标图表：`pie` / `radar` 未实现（写成这些会报「图谱类型暂不支持」并带行号）；
+   函数采样只支持一元表达式（`+ - * / ^`、括号、`sin/cos/tan/sqrt/abs/exp/ln/log/floor/ceil/round`）。
+7. 行内 HTML（`<br>`、`<kbd>` 等）只保留文字，`<br>` 转成换行，不复刻全部样式。
+8. 超宽的单行内容（超长公式、超长代码行）不折断。
 
 ## License
 

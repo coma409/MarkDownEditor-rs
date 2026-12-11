@@ -11,6 +11,7 @@ comrak.workspace = true
 katex-native.workspace = true
 mermaid-svg.workspace = true
 plantuml-core.workspace = true
+rustybuzz.workspace = true
 syntect.workspace = true
 resvg.workspace = true
 image.workspace = true

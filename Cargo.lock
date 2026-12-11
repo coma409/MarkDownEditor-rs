@@ -2411,6 +2411,7 @@ dependencies = [
  "plantuml-core",
  "regex",
  "resvg 0.50.0",
+ "rustybuzz",
  "syntect",
 ]
 

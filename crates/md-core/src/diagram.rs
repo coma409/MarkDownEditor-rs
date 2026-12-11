@@ -1,8 +1,10 @@
-//! 图表渲染：mermaid / plantuml 代码块 → SVG → 位图。
+//! 图表渲染：mermaid / plantuml / chart 代码块 → SVG → 位图。
 //!
 //! 对照旧实现：旧版把 ```plantuml``` 交给 `java -jar plantuml.jar -pipe -tsvg`（还要
 //! Graphviz 的 dot.exe），把 ```mermaid``` 交给浏览器里的 mermaid.js。
-//! 现在两者都是纯 Rust：`plantuml-core`、`mermaid-svg`，产出 SVG 后用 `resvg` 光栅化。
+//! 现在前两者是纯 Rust（`plantuml-core`、`mermaid-svg`），XY 坐标图表则由本仓库的
+//! [`crate::chart`] 模块自实现（官方 PlantUML 直到 1.2026.0 才有 chart 图，纯 Rust 的
+//! 重实现尚未跟进），三者都产出 SVG 后用 `resvg` 光栅化。
 
 use std::sync::{Arc, OnceLock};
 
@@ -10,20 +12,30 @@ use resvg::tiny_skia;
 use resvg::usvg;
 
 use crate::bitmap::Bitmap;
+use crate::chart;
+use crate::theme::Theme;
 
 /// 支持的图表种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagramKind {
     Mermaid,
     Plantuml,
+    /// XY 坐标图表：`xychart` / `xychart-beta`（Mermaid 写法）与 `@startchart`（PlantUML 写法）
+    Chart,
 }
 
 impl DiagramKind {
     /// 按代码块 info string 判断是不是图表。
+    ///
+    /// 只看**第一个词**：官方写法允许在语言名后面跟参数
+    /// （`xychart horizontal`、`mermaid renderer=...`、`plantuml format=svg`），
+    /// 整串比对会把它们当成普通代码块。
     pub fn from_lang(lang: &str) -> Option<Self> {
-        match lang.trim().to_ascii_lowercase().as_str() {
+        let word = lang.trim().split_whitespace().next()?.to_ascii_lowercase();
+        match word.as_str() {
             "mermaid" => Some(Self::Mermaid),
             "plantuml" | "puml" | "uml" => Some(Self::Plantuml),
+            "xychart" | "xychart-beta" | "chart" | "xy" => Some(Self::Chart),
             _ => None,
         }
     }
@@ -32,22 +44,58 @@ impl DiagramKind {
         match self {
             Self::Mermaid => "mermaid",
             Self::Plantuml => "plantuml",
+            Self::Chart => "chart",
         }
     }
+}
+
+/// 把围栏 info string 里的参数并进源码首行（` ```xychart horizontal ` 这种写法）。
+///
+/// Mermaid 的官方写法是把方向写进块内首行（` ```mermaid ` 里第一行 `xychart horizontal`），
+/// 但把参数写在围栏上也常见。这里把参数补成一行 `xychart <参数>`，两种写法都能生效。
+/// 没有参数时原样借用，不做多余分配（预览每帧都会调用）。
+pub fn chart_source<'a>(lang: &str, code: &'a str) -> std::borrow::Cow<'a, str> {
+    let mut words = lang.split_whitespace();
+    let _keyword = words.next();
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    // 块内首行已经写了 xychart / orientation 就不再补
+    let first_line = code.lines().next().unwrap_or("").trim().to_ascii_lowercase();
+    if first_line.starts_with("xychart") || first_line.starts_with("orientation") {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    std::borrow::Cow::Owned(format!("xychart {}\n{code}", rest.join(" ")))
 }
 
 /// 图表源码 → SVG 字符串。
 pub fn render_svg(kind: DiagramKind, source: &str) -> Result<String, String> {
+    render_svg_with_theme(kind, source, &Theme::default())
+}
+
+/// 同上，但颜色跟随给定主题（HTML 导出与预览共用）。
+pub fn render_svg_with_theme(
+    kind: DiagramKind,
+    source: &str,
+    theme: &Theme,
+) -> Result<String, String> {
     match kind {
         DiagramKind::Mermaid => {
             mermaid_svg::render(source).map_err(|err| format!("Mermaid 渲染失败：{err:?}"))
         }
-        DiagramKind::Plantuml => plantuml_core::render(source)
-            .map_err(|err| format!("PlantUML 渲染失败：{err:?}")),
+        DiagramKind::Plantuml => {
+            // `@startchart` 是后来的 chart 语法，plantuml-core 还不认；这里转交自实现的图表内核
+            if source.contains("@startchart") {
+                return chart::render_svg(source, theme);
+            }
+            plantuml_core::render(source).map_err(|err| format!("PlantUML 渲染失败：{err:?}"))
+        }
+        DiagramKind::Chart => chart::render_svg(source, theme),
     }
 }
 
-fn font_db() -> &'static Arc<usvg::fontdb::Database> {
+pub(crate) fn font_db() -> &'static Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -101,7 +149,54 @@ mod tests {
         assert_eq!(DiagramKind::from_lang("mermaid"), Some(DiagramKind::Mermaid));
         assert_eq!(DiagramKind::from_lang("plantuml"), Some(DiagramKind::Plantuml));
         assert_eq!(DiagramKind::from_lang("puml"), Some(DiagramKind::Plantuml));
+        assert_eq!(DiagramKind::from_lang("xychart"), Some(DiagramKind::Chart));
+        assert_eq!(DiagramKind::from_lang("chart"), Some(DiagramKind::Chart));
+        // 语言名后面带参数（官方写法：`xychart horizontal`）
+        assert_eq!(
+            DiagramKind::from_lang("xychart horizontal"),
+            Some(DiagramKind::Chart)
+        );
+        assert_eq!(
+            DiagramKind::from_lang("  xychart-beta  "),
+            Some(DiagramKind::Chart)
+        );
         assert_eq!(DiagramKind::from_lang("rust"), None);
+    }
+
+    #[test]
+    fn chart_source_merges_fence_parameters() {
+        // 无参数：原样借用，不分配
+        assert!(matches!(
+            chart_source("xychart", "title t\nbar [1]\n"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // 参数并成首行
+        assert_eq!(
+            chart_source("xychart horizontal", "title t\nbar [1]\n").as_ref(),
+            "xychart horizontal\ntitle t\nbar [1]\n"
+        );
+        // 块内首行已有 xychart 时不重复补
+        assert_eq!(
+            chart_source("chart horizontal", "xychart vertical\ntitle t\n").as_ref(),
+            "xychart vertical\ntitle t\n"
+        );
+    }
+
+    #[test]
+    fn renders_xy_chart_and_routes_startchart() {
+        let source = "xychart\nx-axis [甲, 乙, 丙]\ny-axis 0 --> 10\nbar \"数据\" [3, 7, 5]\n";
+        let svg = render_svg(DiagramKind::Chart, source).expect("图表应能渲染");
+        assert!(svg.contains("<svg") && svg.contains("数据"));
+        let bitmap = rasterize_svg(&svg, 1.0).expect("图表 SVG 应能光栅化");
+        assert!(bitmap.width > 300 && bitmap.height > 120);
+
+        // ```plantuml``` 里写 @startchart 也要能出图（plantuml-core 不支持它）
+        let routed = render_svg(
+            DiagramKind::Plantuml,
+            "@startchart\nh-axis [A, B]\nv-axis 0 --> 10\nbar [1, 2]\n@endchart\n",
+        )
+        .expect("应转交自实现的图表内核");
+        assert!(routed.contains("<rect"));
     }
 
     #[test]

@@ -418,7 +418,9 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, cx: &mut PreviewCtx<'_>, indent: u
         Block::Code { lang, code } => {
             let lang_id = code_lang(lang);
             if let Some(kind) = lang_id.as_deref().and_then(DiagramKind::from_lang) {
-                diagram_ui(ui, kind, code, cx);
+                // 围栏参数（如 ```xychart horizontal）要并进源码首行
+                let source = md_core::diagram::chart_source(lang_id.as_deref().unwrap_or_default(), code);
+                diagram_ui(ui, kind, &source, cx);
             } else {
                 code_block_ui(ui, code, lang_id.as_deref(), cx);
             }

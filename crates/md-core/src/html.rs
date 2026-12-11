@@ -173,7 +173,9 @@ fn block_to_html(block: &Block, theme: &Theme, math_px: f64) -> String {
         Block::Code { lang, code } => {
             let lang_id = code_lang(lang);
             if let Some(kind) = lang_id.as_deref().and_then(DiagramKind::from_lang) {
-                return diagram_html(kind, code);
+                // 围栏参数（如 ```xychart horizontal）要并进源码首行
+                let source = diagram::chart_source(lang_id.as_deref().unwrap_or_default(), code);
+                return diagram_html(kind, &source);
             }
             let label = escape_html(&highlight::display_lang(lang_id.as_deref()));
             format!(

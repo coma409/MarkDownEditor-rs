@@ -12,6 +12,7 @@
 
 pub mod ast;
 pub mod bitmap;
+pub mod chart;
 pub mod diagram;
 pub mod doc;
 pub mod highlight;

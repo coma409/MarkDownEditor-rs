@@ -51,7 +51,7 @@ fn print_usage() {
 用法：
   md-cli convert <输入.md> [-o 输出.html] [--title 标题]
   md-cli math <TeX 公式> [--display] [-o 输出.svg|输出.png] [--px 18]
-  md-cli diagram <mermaid|plantuml> <输入文件> [-o 输出.svg|输出.png] [--scale 2]
+  md-cli diagram <mermaid|plantuml|chart> <输入文件> [-o 输出.svg|输出.png] [--scale 2]
 
 不给 -o 时，convert 输出到标准输出；其余子命令输出统计信息。"
     );
@@ -171,10 +171,11 @@ fn cmd_diagram(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "mermaid" if kind.is_none() => kind = Some(md_core::DiagramKind::Mermaid),
             "plantuml" | "puml" if kind.is_none() => kind = Some(md_core::DiagramKind::Plantuml),
+            "chart" | "xychart" if kind.is_none() => kind = Some(md_core::DiagramKind::Chart),
             _ => rest.push(arg.clone()),
         }
     }
-    let kind = kind.ok_or("缺少图表类型（mermaid|plantuml）")?;
+    let kind = kind.ok_or("缺少图表类型（mermaid|plantuml|chart）")?;
     let opts = parse_opts(&rest)?;
     let source = read_text(&opts.input)?;
     match &opts.output {

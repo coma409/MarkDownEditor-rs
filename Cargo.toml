@@ -16,6 +16,8 @@ katex-native = { version = "0.1", features = ["raster"] }
 # 图表（替代 mermaid / Java PlantUML）
 mermaid-svg = "0.8"
 plantuml-core = "0.6"
+# XY 坐标图表的文本测量（与 resvg 文本排版同一个引擎，已是其传递依赖，无额外构建成本）
+rustybuzz = "0.20"
 # 代码高亮（替代 prismjs）
 syntect = { version = "5.3", default-features = false, features = [
     "default-syntaxes",
