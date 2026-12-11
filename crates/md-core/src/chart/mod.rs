@@ -49,25 +49,37 @@ use crate::theme::Theme;
 
 /// 图表源码 → SVG 字符串。
 pub fn render_svg(source: &str, theme: &Theme) -> Result<String, String> {
+    render_svg_sized(source, theme).map(|(svg, _, _)| svg)
+}
+
+/// 同上，同时返回排版出的逻辑宽高——预览要拿它在光栅化完成前**精确占位**。
+pub fn render_svg_sized(source: &str, theme: &Theme) -> Result<(String, f32, f32), String> {
     let spec = syntax::parse(source)?;
     let layout = compute_layout(&spec, theme)?;
-    Ok(paint::render(&layout, theme))
+    let svg = paint::render(&layout, theme);
+    Ok((svg, layout.width, layout.height))
 }
 
 /// 按图的形态挑布局：笛卡尔走 `layout`，饼图/雷达走 `radial`。
+///
+/// 画布宽高在这里统一取整：SVG 头写的是整数尺寸，resvg 按它出位图；布局若报
+/// 405.6，光栅化就是 812/2 = 406，异步占位会差 1 px（块高抖动 0.5 pt）。
 pub fn compute_layout(spec: &Spec, theme: &Theme) -> Result<layout::ChartLayout, String> {
-    match spec.chart_type() {
-        ChartType::Cartesian => layout::compute(spec, theme),
+    let mut canvas = match spec.chart_type() {
+        ChartType::Cartesian => layout::compute(spec, theme)?,
         ChartType::Pie => {
             let measurer = measure::Measurer::new(crate::diagram::font_db().clone());
             let pie = spec.polar.pie.as_ref().expect("已判定为饼图");
-            radial::compute_pie(spec, pie, theme, &measurer)
+            radial::compute_pie(spec, pie, theme, &measurer)?
         }
         ChartType::Radar => {
             let measurer = measure::Measurer::new(crate::diagram::font_db().clone());
-            radial::compute_radar(spec, &spec.polar, theme, &measurer)
+            radial::compute_radar(spec, &spec.polar, theme, &measurer)?
         }
-    }
+    };
+    canvas.width = canvas.width.round().max(1.0);
+    canvas.height = canvas.height.round().max(1.0);
+    Ok(canvas)
 }
 
 #[cfg(test)]
@@ -278,6 +290,33 @@ mod tests {
         )
         .expect_err("雷达图与折线混用应报错");
         assert!(mixed.contains("混用"), "{mixed}");
+    }
+
+    #[test]
+    fn sized_render_matches_raster_size() {
+        // 异步占位用的尺寸必须与光栅化结果完全一致，否则图出来会顶动下面的内容
+        for source in [
+            "pie \"空气\" [氮: 78, 氧: 21, 氩: 1] labels percent\n",
+            "pie \"环\" donut 40%\n* A : 3\n* B : 2\n",
+            "radar \"A\" [4, 3, 5] #3366CC\nradar \"B\" [2, 5, 3]\na-axis [甲, 乙, 丙]\nr-axis 0 --> 5 spacing 1\n",
+        ] {
+            let (svg, w, h) = render_svg_sized(source, &Theme::default()).expect("应能渲染");
+            for scale in [1.0_f32, 2.0] {
+                let bitmap = crate::diagram::rasterize_svg(&svg, scale).expect("应能光栅化");
+                assert_eq!(
+                    bitmap.width,
+                    (w * scale).round() as u32,
+                    "宽不一致：layout {w} × {scale} vs 位图 {}",
+                    bitmap.width
+                );
+                assert_eq!(
+                    bitmap.height,
+                    (h * scale).round() as u32,
+                    "高不一致：layout {h} × {scale} vs 位图 {}",
+                    bitmap.height
+                );
+            }
+        }
     }
 
     #[test]

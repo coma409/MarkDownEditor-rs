@@ -14,7 +14,7 @@ use md_core::highlight;
 use md_core::theme::Theme;
 use md_core::{Align, Block, DiagramKind, Inline, ListItem, code_lang};
 
-use crate::assets::{AssetCache, MathOutcome};
+use crate::assets::{AssetCache, DiagramOutcome, MathOutcome};
 
 /// 渲染一行所需的上下文（借用，避免与 App 的可变借用打架）。
 pub struct PreviewCtx<'a> {
@@ -1324,25 +1324,39 @@ fn math_block_ui(ui: &mut egui::Ui, tex: &str, display: bool, cx: &mut PreviewCt
 
 fn diagram_ui(ui: &mut egui::Ui, kind: DiagramKind, source: &str, cx: &mut PreviewCtx<'_>) {
     let ppp = ui.ctx().pixels_per_point();
-    match cx.cache.diagram(ui.ctx(), kind, source, ppp) {
-        Ok(loaded) => {
-            let available = cx.content_width(ui);
-            let mut size = loaded.size;
-            if size.x > available && size.x > 0.0 {
-                size *= available / size.x;
-            }
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(available, size.y + 8.0), egui::Sense::hover());
-            let x = rect.left() + ((available - size.x) * 0.5).max(0.0);
-            let image_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 4.0), size);
+    let available = cx.content_width(ui);
+
+    // 统一按「占位 → 贴图」两段走：占位高度在 Pending 与 Ready 时完全一致，
+    // 所以图出来的时候块不会跳（极坐标图的光栅化在后台线程做）
+    let (size, texture) = match cx.cache.diagram_async(ui.ctx(), kind, source, ppp) {
+        DiagramOutcome::Ready(loaded) => (loaded.size, Some(loaded.texture)),
+        DiagramOutcome::Pending { size } => (size, None),
+        DiagramOutcome::Failed(err) => return error_block(ui, kind.as_str(), &err, source, cx),
+    };
+    let mut size = size;
+    if size.x > available && size.x > 0.0 {
+        size *= available / size.x;
+    }
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(available, size.y + 8.0), egui::Sense::hover());
+    let x = rect.left() + ((available - size.x) * 0.5).max(0.0);
+    let image_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 4.0), size);
+    match texture {
+        Some(texture) => {
             ui.painter().image(
-                loaded.texture.id(),
+                texture.id(),
                 image_rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
         }
-        Err(err) => error_block(ui, kind.as_str(), &err, source, cx),
+        // 还没画好：留白占位（尺寸已定，不会跳），下一帧换图
+        None => {
+            let (r, g, b) = cx.theme.code_bg.tuple();
+            ui.painter()
+                .rect_filled(image_rect, 0.0, egui::Color32::from_rgb(r, g, b));
+            ui.ctx().request_repaint();
+        }
     }
 }
 

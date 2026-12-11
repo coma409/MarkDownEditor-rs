@@ -53,6 +53,17 @@ enum Entry {
     Failed(String),
 }
 
+/// 图表的一次请求结果。
+pub enum DiagramOutcome {
+    /// 已就绪
+    Ready(Loaded),
+    /// 正在后台光栅化。`size` 来自**同步**跑完的排版结果，是精确尺寸，
+    /// 调用方据此占位，结果回来不会引起块高变化。
+    Pending { size: egui::Vec2 },
+    /// 渲染失败（语法错误等）
+    Failed(String),
+}
+
 /// 一张图片的请求结果。
 pub enum ImageOutcome {
     Ready(Loaded),
@@ -163,6 +174,54 @@ impl ImagePool {
     }
 }
 
+/// 一个图表光栅化任务：(缓存键, SVG 文本, 缩放)。
+type DiagramJob = (u64, String, f32);
+
+/// 图表光栅化线程池。排版 + 生成 SVG 很快（实测 0.1–0.3 ms），大头是 resvg 光栅化
+/// （6–7 ms @2x）：一张饼图放 UI 线程就是一次掉帧。
+struct DiagramPool {
+    jobs: Sender<DiagramJob>,
+    results: Receiver<(u64, Result<Bitmap, String>)>,
+}
+
+impl DiagramPool {
+    fn new() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get().clamp(1, 2))
+            .unwrap_or(1);
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<DiagramJob>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        for index in 0..threads {
+            let rx = Arc::clone(&job_rx);
+            let tx = res_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("md-diagram-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = match rx.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => break,
+                        };
+                        guard.recv()
+                    };
+                    let Ok((key, svg, scale)) = job else {
+                        break;
+                    };
+                    let result = md_core::diagram::rasterize_svg(&svg, scale);
+                    if tx.send((key, result)).is_err() {
+                        break;
+                    }
+                })
+                .ok();
+        }
+        Self {
+            jobs: job_tx,
+            results: res_rx,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AssetCache {
     math: HashMap<u64, Entry>,
@@ -181,6 +240,9 @@ pub struct AssetCache {
     /// 正在后台解码的图片：key → 占位尺寸
     pending_images: HashMap<u64, egui::Vec2>,
     image_pool: Option<ImagePool>,
+    /// 正在后台光栅化的图表：key → 占位尺寸（点）
+    pending_diagrams: HashMap<u64, egui::Vec2>,
+    diagram_pool: Option<DiagramPool>,
 }
 
 impl Drop for AssetCache {
@@ -188,6 +250,7 @@ impl Drop for AssetCache {
         // 断开任务通道，工作线程会自行退出
         self.pool = None;
         self.image_pool = None;
+        self.diagram_pool = None;
     }
 }
 
@@ -293,34 +356,36 @@ fn trim<V>(map: &mut HashMap<u64, V>, order: &mut VecDeque<u64>, cap: usize) {
 }
 
 impl AssetCache {
-    /// 把后台完成的公式结果收进来，返回本次完成的条数。
+    /// 把后台完成的结果（公式 / 图片 / 图表）收进来，返回本次完成的条数。
+    ///
+    /// 三个线程池各收各的——**不能**因为某个池还没创建就提前返回，
+    /// 否则「只有图表在渲染、公式还没出现」时图表结果永远收不到（实测卡死 20 s 超时）。
     pub fn poll(&mut self, ctx: &egui::Context) -> usize {
-        let Some(pool) = self.pool.as_ref() else {
-            return 0;
-        };
         let mut done = 0;
-        loop {
-            match pool.results.try_recv() {
-                Ok((cache_key, result)) => {
-                    self.pending.remove(&cache_key);
-                    match result {
-                        Ok(bitmap) => {
-                            let loaded = loaded(ctx, &bitmap);
-                            self.math.insert(cache_key, Entry::Ready(loaded));
+        if let Some(pool) = self.pool.as_ref() {
+            loop {
+                match pool.results.try_recv() {
+                    Ok((cache_key, result)) => {
+                        self.pending.remove(&cache_key);
+                        match result {
+                            Ok(bitmap) => {
+                                let loaded = loaded(ctx, &bitmap);
+                                self.math.insert(cache_key, Entry::Ready(loaded));
+                            }
+                            Err(err) => {
+                                self.math.insert(cache_key, Entry::Failed(err));
+                            }
                         }
-                        Err(err) => {
-                            self.math.insert(cache_key, Entry::Failed(err));
-                        }
+                        self.math_order.push_back(cache_key);
+                        done += 1;
                     }
-                    self.math_order.push_back(cache_key);
-                    done += 1;
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break,
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
             }
-        }
-        if done > 0 {
-            trim(&mut self.math, &mut self.math_order, MATH_CAP);
+            if done > 0 {
+                trim(&mut self.math, &mut self.math_order, MATH_CAP);
+            }
         }
         // 图片解码结果
         let mut images_done = 0;
@@ -357,12 +422,41 @@ impl AssetCache {
         if images_done > 0 {
             trim(&mut self.images, &mut self.image_order, IMAGE_CAP);
         }
-        done + images_done
+        // 图表光栅化结果
+        let mut diagrams_done = 0;
+        if let Some(pool) = self.diagram_pool.as_ref() {
+            loop {
+                match pool.results.try_recv() {
+                    Ok((cache_key, result)) => {
+                        self.pending_diagrams.remove(&cache_key);
+                        match result {
+                            Ok(bitmap) => {
+                                let loaded = loaded(ctx, &bitmap);
+                                self.diagrams.insert(cache_key, Entry::Ready(loaded));
+                            }
+                            Err(err) => {
+                                self.diagrams.insert(cache_key, Entry::Failed(err));
+                            }
+                        }
+                        self.diagram_order.push_back(cache_key);
+                        diagrams_done += 1;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        if diagrams_done > 0 {
+            trim(&mut self.diagrams, &mut self.diagram_order, DIAGRAM_CAP);
+        }
+        done + images_done + diagrams_done
     }
 
     /// 是否还有公式在后台渲染（自检截图要等它们落定）。
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || !self.pending_images.is_empty()
+        !self.pending.is_empty()
+            || !self.pending_images.is_empty()
+            || !self.pending_diagrams.is_empty()
     }
 
     /// 公式 → 纹理（**异步**）。
@@ -430,20 +524,64 @@ impl AssetCache {
         MathOutcome::Pending { size, ascent }
     }
 
-    /// 图表 → 纹理。`scale` 传 `pixels_per_point`，保证屏幕上是清晰的。
-    pub fn diagram(
+    /// 图表 → 纹理 / 占位（**极坐标图异步**）。
+    ///
+    /// 只有饼图/雷达走异步：它们排版 + 生成 SVG 只要 0.1–0.3 ms，而 resvg 光栅化要
+    /// 6–7 ms（@2x），放 UI 线程就是一次掉帧。占位尺寸来自**同步**跑完的排版结果，
+    /// 所以是精确值，结果回来不改块高。笛卡尔图仍同步（已被验收，不在此次范围）。
+    pub fn diagram_async(
         &mut self,
         ctx: &egui::Context,
         kind: DiagramKind,
         source: &str,
         scale: f32,
-    ) -> Result<Loaded, String> {
+    ) -> DiagramOutcome {
         let scale_q = (scale * 4.0).round() / 4.0;
         let cache_key = key(&["diagram", kind.as_str(), source, &format!("{scale_q:.2}")]);
         match self.diagrams.get(&cache_key) {
-            Some(Entry::Ready(loaded)) => return Ok(loaded.clone()),
-            Some(Entry::Failed(err)) => return Err(err.clone()),
+            Some(Entry::Ready(loaded)) => return DiagramOutcome::Ready(loaded.clone()),
+            Some(Entry::Failed(err)) => return DiagramOutcome::Failed(err.clone()),
             None => {}
+        }
+        // 是不是极坐标图（要异步）？排版很便宜，顺手算出精确尺寸
+        let polar = md_core::chart::syntax::parse(source)
+            .map(|spec| spec.chart_type())
+            .ok()
+            .filter(|chart_type| *chart_type != md_core::chart::model::ChartType::Cartesian);
+        if let Some(_chart_type) = polar {
+            if let Some(size) = self.pending_diagrams.get(&cache_key) {
+                return DiagramOutcome::Pending { size: *size };
+            }
+            // 同步排版拿到精确尺寸 + SVG（0.1–0.3 ms），再把它交给工作线程光栅化
+            match md_core::chart::render_svg_sized(source, &md_core::theme::Theme::default()) {
+                Ok((svg, w, h)) => {
+                    // `loaded()` 里 size = 位图宽 / ppp，而位图按 scale=ppp 光栅化，
+                    // 所以返回后正好等于排版的逻辑宽高 —— 占位尺寸与最终完全一致
+                    let size = egui::vec2(w, h);
+                    let pool = self.diagram_pool.get_or_insert_with(DiagramPool::new);
+                    if pool.jobs.send((cache_key, svg.clone(), scale_q)).is_ok() {
+                        self.pending_diagrams.insert(cache_key, size);
+                        return DiagramOutcome::Pending { size };
+                    }
+                    // 线程池投不进去：退回同步，别让用户看不到图
+                    return match md_core::diagram::rasterize_svg(&svg, scale_q) {
+                        Ok(bitmap) => {
+                            let loaded = loaded(ctx, &bitmap);
+                            self.diagrams.insert(cache_key, Entry::Ready(loaded.clone()));
+                            self.diagram_order.push_back(cache_key);
+                            trim(&mut self.diagrams, &mut self.diagram_order, DIAGRAM_CAP);
+                            DiagramOutcome::Ready(loaded)
+                        }
+                        Err(err) => DiagramOutcome::Failed(err),
+                    };
+                }
+                Err(err) => {
+                    self.diagrams.insert(cache_key, Entry::Failed(err.clone()));
+                    self.diagram_order.push_back(cache_key);
+                    trim(&mut self.diagrams, &mut self.diagram_order, DIAGRAM_CAP);
+                    return DiagramOutcome::Failed(err);
+                }
+            }
         }
         match md_core::diagram::render_bitmap(kind, source, scale_q) {
             Ok(bitmap) => {
@@ -451,13 +589,13 @@ impl AssetCache {
                 self.diagrams.insert(cache_key, Entry::Ready(loaded.clone()));
                 self.diagram_order.push_back(cache_key);
                 trim(&mut self.diagrams, &mut self.diagram_order, DIAGRAM_CAP);
-                Ok(loaded)
+                DiagramOutcome::Ready(loaded)
             }
             Err(err) => {
                 self.diagrams.insert(cache_key, Entry::Failed(err.clone()));
                 self.diagram_order.push_back(cache_key);
                 trim(&mut self.diagrams, &mut self.diagram_order, DIAGRAM_CAP);
-                Err(err)
+                DiagramOutcome::Failed(err)
             }
         }
     }
@@ -610,6 +748,65 @@ mod tests {
             }
             _ => panic!("第二次请求应当命中缓存"),
         }
+    }
+
+    #[test]
+    fn polar_chart_renders_off_thread_with_exact_placeholder() {
+        let ctx = egui::Context::default();
+        let mut cache = AssetCache::default();
+        let source = "pie \"空气\" [氮: 78, 氧: 21, 氩: 1] labels percent\n";
+        let first = cache.diagram_async(&ctx, DiagramKind::Chart, source, 1.0);
+        let pending_size = match first {
+            DiagramOutcome::Pending { size } => size,
+            DiagramOutcome::Ready(_) => panic!("极坐标图应走异步（先返回占位）"),
+            DiagramOutcome::Failed(err) => panic!("不应失败：{err}"),
+        };
+        assert!(pending_size.x > 100.0 && pending_size.y > 100.0, "占位尺寸要真实");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while cache.has_pending() {
+            cache.poll(&ctx);
+            if !cache.has_pending() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "图表后台光栅化超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cache.poll(&ctx);
+
+        match cache.diagram_async(&ctx, DiagramKind::Chart, source, 1.0) {
+            DiagramOutcome::Ready(loaded) => {
+                // 占位与真图必须同尺寸，否则图出来会把下面的内容顶走
+                assert!(
+                    (loaded.size.x - pending_size.x).abs() < 0.6
+                        && (loaded.size.y - pending_size.y).abs() < 0.6,
+                    "占位 {:?} 与真图 {:?} 不一致",
+                    pending_size,
+                    loaded.size
+                );
+            }
+            other => panic!(
+                "第二次请求应命中缓存，实际 {}",
+                match other {
+                    DiagramOutcome::Pending { .. } => "仍在渲染",
+                    DiagramOutcome::Failed(_) => "失败",
+                    DiagramOutcome::Ready(_) => "就绪",
+                }
+            ),
+        }
+    }
+
+    #[test]
+    fn cartesian_chart_stays_synchronous() {
+        let ctx = egui::Context::default();
+        let mut cache = AssetCache::default();
+        let source = "xychart\nx-axis [A, B]\ny-axis 0 --> 10\nbar \"s\" [3, 7]\n";
+        // 笛卡尔图不在本次改造范围：应立刻返回纹理
+        match cache.diagram_async(&ctx, DiagramKind::Chart, source, 1.0) {
+            DiagramOutcome::Ready(loaded) => assert!(loaded.size.x > 100.0),
+            _ => panic!("笛卡尔图应同步返回"),
+        }
+        assert!(!cache.has_pending());
     }
 
     #[test]

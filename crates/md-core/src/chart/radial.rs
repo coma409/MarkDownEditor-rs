@@ -14,7 +14,7 @@
 
 use crate::theme::{Rgb, Theme};
 
-use super::layout::{Anchor, ChartLayout, Label, LineSeg, Rect, Shape};
+use super::layout::{wrap_columns, Anchor, ChartLayout, Label, LineSeg, Rect, Shape};
 use super::measure::Measurer;
 use super::model::{PieSpec, PolarSpec};
 
@@ -40,6 +40,10 @@ const RADAR_FILL_ALPHA: f32 = 64.0 / 255.0;
 const ARC_STEP_DEG: f32 = 1.0;
 /// 图例行高
 const LEGEND_ROW_H: f32 = 20.0;
+/// 右侧图例单列最多几行，超出换列
+const LEGEND_MAX_ROWS: usize = 10;
+/// 图例列间距
+const LEGEND_COL_GAP: f32 = 16.0;
 const LEGEND_MARKER: f32 = 11.0;
 
 /// 序列默认配色（与笛卡尔图一致）。
@@ -136,14 +140,20 @@ pub fn compute_pie(
     } else {
         Vec::new()
     };
-    let legend_w = if legend_items.is_empty() {
-        0.0
-    } else {
-        legend_items
-            .iter()
-            .map(|(label, _)| measurer.width(label, FONT_LEGEND) + LEGEND_MARKER + 8.0)
-            .fold(0.0_f32, f32::max)
-    };
+    let legend_columns = wrap_columns(legend_items.len(), LEGEND_MAX_ROWS);
+    let legend_column_widths: Vec<f32> = legend_columns
+        .iter()
+        .map(|column| {
+            column
+                .iter()
+                .map(|index| {
+                    measurer.width(&legend_items[*index].0, FONT_LEGEND) + LEGEND_MARKER + 8.0
+                })
+                .fold(0.0_f32, f32::max)
+        })
+        .collect();
+    let legend_w = legend_column_widths.iter().sum::<f32>()
+        + LEGEND_COL_GAP * (legend_column_widths.len().saturating_sub(1) as f32);
 
     // 外圈名字占的位置：先量再算画布
     let name_outside = legend_items.is_empty();
@@ -295,31 +305,35 @@ pub fn compute_pie(
         }
     }
 
-    // 图例（右侧，竖排）
+    // 图例（右侧竖排，多了就换列）
     if !legend_items.is_empty() {
-        let x = width - MARGIN - legend_w;
+        let mut column_x = width - MARGIN - legend_w;
         let top = MARGIN + title_h;
-        for (index, (label, color)) in legend_items.iter().enumerate() {
-            let y = top + index as f32 * LEGEND_ROW_H;
-            layout.legend.push(super::layout::LegendItem {
-                kind: super::model::SeriesKind::Bar,
-                color: *color,
-                label: Label {
-                    text: label.clone(),
-                    x: x + LEGEND_MARKER + 6.0,
-                    y: y + FONT_LEGEND,
-                    size: FONT_LEGEND,
-                    anchor: Anchor::Start,
-                    rotate: false,
-                    color: theme.text,
-                },
-                marker: Rect {
-                    x,
-                    y: y + 2.0,
-                    w: LEGEND_MARKER,
-                    h: LEGEND_MARKER * 0.8,
-                },
-            });
+        for (column, indexes) in legend_columns.iter().enumerate() {
+            for (row, index) in indexes.iter().enumerate() {
+                let (label, color) = &legend_items[*index];
+                let y = top + row as f32 * LEGEND_ROW_H;
+                layout.legend.push(super::layout::LegendItem {
+                    kind: super::model::SeriesKind::Bar,
+                    color: *color,
+                    label: Label {
+                        text: label.clone(),
+                        x: column_x + LEGEND_MARKER + 6.0,
+                        y: y + FONT_LEGEND,
+                        size: FONT_LEGEND,
+                        anchor: Anchor::Start,
+                        rotate: false,
+                        color: theme.text,
+                    },
+                    marker: Rect {
+                        x: column_x,
+                        y: y + 2.0,
+                        w: LEGEND_MARKER,
+                        h: LEGEND_MARKER * 0.8,
+                    },
+                });
+            }
+            column_x += legend_column_widths[column] + LEGEND_COL_GAP;
         }
     }
 
@@ -406,14 +420,20 @@ pub fn compute_radar(
             )
         })
         .collect();
-    let legend_w = if legend_items.is_empty() {
-        0.0
-    } else {
-        legend_items
-            .iter()
-            .map(|(label, _)| measurer.width(label, FONT_LEGEND) + LEGEND_MARKER + 8.0)
-            .fold(0.0_f32, f32::max)
-    };
+    let legend_columns = wrap_columns(legend_items.len(), LEGEND_MAX_ROWS);
+    let legend_column_widths: Vec<f32> = legend_columns
+        .iter()
+        .map(|column| {
+            column
+                .iter()
+                .map(|index| {
+                    measurer.width(&legend_items[*index].0, FONT_LEGEND) + LEGEND_MARKER + 8.0
+                })
+                .fold(0.0_f32, f32::max)
+        })
+        .collect();
+    let legend_w = legend_column_widths.iter().sum::<f32>()
+        + LEGEND_COL_GAP * (legend_column_widths.len().saturating_sub(1) as f32);
     let title_h = if spec.title.trim().is_empty() {
         0.0
     } else {
@@ -549,31 +569,35 @@ pub fn compute_radar(
         }
     }
 
-    // 图例
+    // 图例（右侧竖排，多了就换列）
     if !legend_items.is_empty() {
-        let x = width - MARGIN - legend_w;
+        let mut column_x = width - MARGIN - legend_w;
         let top = MARGIN + title_h;
-        for (index, (label, color)) in legend_items.iter().enumerate() {
-            let y = top + index as f32 * LEGEND_ROW_H;
-            layout.legend.push(super::layout::LegendItem {
-                kind: super::model::SeriesKind::Bar,
-                color: *color,
-                label: Label {
-                    text: label.clone(),
-                    x: x + LEGEND_MARKER + 6.0,
-                    y: y + FONT_LEGEND,
-                    size: FONT_LEGEND,
-                    anchor: Anchor::Start,
-                    rotate: false,
-                    color: theme.text,
-                },
-                marker: Rect {
-                    x,
-                    y: y + 2.0,
-                    w: LEGEND_MARKER,
-                    h: LEGEND_MARKER * 0.8,
-                },
-            });
+        for (column, indexes) in legend_columns.iter().enumerate() {
+            for (row, index) in indexes.iter().enumerate() {
+                let (label, color) = &legend_items[*index];
+                let y = top + row as f32 * LEGEND_ROW_H;
+                layout.legend.push(super::layout::LegendItem {
+                    kind: super::model::SeriesKind::Bar,
+                    color: *color,
+                    label: Label {
+                        text: label.clone(),
+                        x: column_x + LEGEND_MARKER + 6.0,
+                        y: y + FONT_LEGEND,
+                        size: FONT_LEGEND,
+                        anchor: Anchor::Start,
+                        rotate: false,
+                        color: theme.text,
+                    },
+                    marker: Rect {
+                        x: column_x,
+                        y: y + 2.0,
+                        w: LEGEND_MARKER,
+                        h: LEGEND_MARKER * 0.8,
+                    },
+                });
+            }
+            column_x += legend_column_widths[column] + LEGEND_COL_GAP;
         }
     }
 

@@ -409,6 +409,12 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
             text = trimmed;
             continue;
         }
+        // `marker triangle` 要整对摘掉，否则会只剩一个 `marker` 卡在行尾
+        if let Some((head, shape)) = strip_marker_word(&text) {
+            marker = shape;
+            text = head;
+            continue;
+        }
         if let Some((head, shape)) = strip_shape_suffix(&text) {
             marker = shape;
             text = head;
@@ -439,8 +445,19 @@ fn parse_series(kind: SeriesKind, rest: &str, line_no: usize) -> Result<Series, 
         ));
     };
     let name = unquote(&text[..bracket]).trim().to_string();
-    let inner = bracket_content(&text[bracket..])
+    let after = &text[bracket..];
+    let inner = bracket_content(after)
         .ok_or_else(|| format!("第 {line_no} 行：方括号没有闭合"))?;
+    // 方括号后面只允许出现已经摘掉的修饰词（颜色 / v2 / labels / 标记形状）。
+    // 还有别的东西说明这一行写坏了（常见：把两条序列挤在一行），静默丢弃会让人查半天
+    let tail = matching_bracket(after)
+        .map(|close| after[close + 1..].trim())
+        .unwrap_or("");
+    if !tail.is_empty() {
+        return Err(format!(
+            "第 {line_no} 行：方括号后面还有多余内容「{tail}」——每条序列要单独一行"
+        ));
+    }
 
     let mut series = Series {
         kind,
@@ -541,6 +558,23 @@ fn strip_shape_suffix(text: &str) -> Option<(String, Marker)> {
         }
     }
     None
+}
+
+/// `marker triangle` 形式（两个词一起摘）。返回「去掉后的文本」与形状。
+fn strip_marker_word(text: &str) -> Option<(String, Marker)> {
+    let trimmed = text.trim_end();
+    let cut = trimmed.rfind(char::is_whitespace)?;
+    let shape = shape_from_name(&trimmed[cut + 1..].to_ascii_lowercase())?;
+    let head = trimmed[..cut].trim_end();
+    let head_cut = head.rfind(char::is_whitespace)?;
+    if !head[head_cut + 1..].eq_ignore_ascii_case("marker") {
+        return None;
+    }
+    let rest = head[..head_cut].trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((rest.to_string(), shape))
 }
 
 fn shape_from_name(name: &str) -> Option<Marker> {
@@ -859,6 +893,25 @@ fn strip_list_marker(line: &str) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// 从首个 `[` 起找配对的 `]`（数据里可能还有括号，逐层计数）。
+fn matching_bracket(text: &str) -> Option<usize> {
+    let open = text.find('[')?;
+    let mut depth = 0usize;
+    for (index, ch) in text[open..].char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// 把数据项尾部的引号标签摘出来：`5 "peak"` → (`5 `, Some("peak"))。
@@ -1292,6 +1345,16 @@ mod tests {
         assert!(parse("pie \"p\" [A: 0]\n").is_err(), "全零应报错");
         assert!(parse("pie \"p\" [A: 1, B: 2]\nbar [1]\n").is_err(), "混用应报错");
         assert!(parse("radar \"r\" [1, 2]\n").is_err(), "少于 3 个类目应报错");
+    }
+
+    #[test]
+    fn rejects_trailing_garbage_after_data() {
+        // 把两条序列挤到一行：必须报错，不能只认第一条
+        let error = parse("xychart\nline \"A\" [1, 2] line \"B\" [3, 4]\n")
+            .expect_err("方括号后还有内容应报错");
+        assert!(error.contains("第 2 行") && error.contains("单独一行"), "{error}");
+        // 正常修饰词不受影响
+        assert!(parse("xychart\nbar \"A\" [1, 2] #ff0000 v2 labels\n").is_ok());
     }
 
     #[test]

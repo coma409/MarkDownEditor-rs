@@ -52,6 +52,12 @@ const LEGEND_MARKER_W: f32 = 14.0;
 const LEGEND_MARKER_H: f32 = 10.0;
 /// 图例行高
 const LEGEND_ROW_H: f32 = 20.0;
+/// 右侧图例单列最多几行，超出就再开一列（否则序列一多就顶出画布）
+const LEGEND_MAX_ROWS: usize = 10;
+/// 图例列间距
+const LEGEND_COL_GAP: f32 = 16.0;
+/// 底部图例里一项占的额外宽度（标记与文字之间的空档 + 项间距）
+const LEGEND_ITEM_GAP: f32 = 16.0;
 
 /// 序列默认配色（未在语法里指定 `#rrggbb` 时按顺序取）。
 const PALETTE: [Rgb; 6] = [
@@ -327,11 +333,37 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
             )
         })
         .collect();
-    let legend_text_width = entries
+    let entry_widths: Vec<f32> = entries
         .iter()
-        .map(|(_, name, _)| measurer.width(name, FONT_LEGEND))
-        .fold(0.0f32, f32::max);
+        .map(|(_, name, _)| LEGEND_MARKER_W + LABEL_GAP + measurer.width(name, FONT_LEGEND))
+        .collect();
     let has_legend = !entries.is_empty();
+    // 右侧图例：竖排到底就换列（按固定的行数上限，免得「行数取决于绘图区高度、
+    // 绘图区宽度又取决于列数」这种死循环）
+    let legend_columns: Vec<Vec<usize>> = if has_legend && legend_pos == LegendPos::Right {
+        wrap_columns(entries.len(), LEGEND_MAX_ROWS)
+    } else {
+        Vec::new()
+    };
+    let legend_column_widths: Vec<f32> = legend_columns
+        .iter()
+        .map(|column| {
+            column
+                .iter()
+                .map(|index| entry_widths[*index])
+                .fold(0.0f32, f32::max)
+        })
+        .collect();
+    let legend_text_width = legend_column_widths.iter().sum::<f32>()
+        + LEGEND_COL_GAP * (legend_column_widths.len().saturating_sub(1) as f32);
+    // 底部图例：按可用宽度折行（宽度用默认画布估，画布不会随图例变宽）
+    let bottom_available = DEFAULT_WIDTH - PAD * 2.0 - 60.0;
+    let legend_rows: Vec<Vec<usize>> = if has_legend && legend_pos == LegendPos::Bottom {
+        wrap_rows(&entry_widths, bottom_available, LEGEND_ITEM_GAP)
+    } else {
+        Vec::new()
+    };
+    let legend_bottom_rows = legend_rows.len().max(1) as f32;
 
     // ── 分配空间 ────────────────────────────────────────────────────────
     let title_text = spec.title.trim().to_string();
@@ -372,7 +404,7 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
         left += FONT_AXIS * LINE_HEIGHT;
     }
     let legend_right_w = if legend_pos == LegendPos::Right && has_legend {
-        LEGEND_MARKER_W + LABEL_GAP + legend_text_width + PAD
+        legend_text_width + LEGEND_COL_GAP + PAD
     } else {
         0.0
     };
@@ -394,7 +426,7 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
         bottom += FONT_AXIS * LINE_HEIGHT + 2.0;
     }
     let legend_bottom_h = if legend_pos == LegendPos::Bottom && has_legend {
-        LEGEND_ROW_H + LABEL_GAP
+        LEGEND_ROW_H * legend_bottom_rows + LABEL_GAP
     } else {
         0.0
     };
@@ -1054,32 +1086,38 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
         };
         match legend_pos {
             LegendPos::Right => {
-                let x = plot.right()
+                let start_x = plot.right()
                     + LABEL_GAP * 2.0
                     + if secondary.is_some() {
                         TICK_LEN + 3.0 + value2_label_width
                     } else {
                         0.0
                     };
-                for (index, (kind, name, color)) in entries.iter().enumerate() {
-                    let y = plot.y + index as f32 * LEGEND_ROW_H;
-                    legend.push(build(x, y, *kind, name, *color));
+                let mut column_x = start_x;
+                for (column, indexes) in legend_columns.iter().enumerate() {
+                    for (row, index) in indexes.iter().enumerate() {
+                        let (kind, name, color) = &entries[*index];
+                        let y = plot.y + row as f32 * LEGEND_ROW_H;
+                        legend.push(build(column_x, y, *kind, name, *color));
+                    }
+                    column_x += legend_column_widths[column] + LEGEND_COL_GAP;
                 }
             }
             LegendPos::Bottom => {
-                let widths: Vec<f32> = entries
-                    .iter()
-                    .map(|(_, name, _)| {
-                        LEGEND_MARKER_W + LABEL_GAP + measurer.width(name, FONT_LEGEND) + 16.0
-                    })
-                    .collect();
-                let total: f32 = widths.iter().sum();
-                let mut x = ((width - total) * 0.5).max(PAD);
-                let y = plot.bottom() + TICK_LEN + cat_label_height + LABEL_GAP
+                let top = plot.bottom() + TICK_LEN + cat_label_height + LABEL_GAP
                     + FONT_AXIS * if bottom_axis_title.is_empty() { 0.0 } else { LINE_HEIGHT };
-                for (index, (kind, name, color)) in entries.iter().enumerate() {
-                    legend.push(build(x, y, *kind, name, *color));
-                    x += widths[index];
+                for (row, indexes) in legend_rows.iter().enumerate() {
+                    let total: f32 = indexes
+                        .iter()
+                        .map(|index| entry_widths[*index] + LEGEND_ITEM_GAP)
+                        .sum();
+                    let mut x = ((width - total) * 0.5).max(PAD);
+                    let y = top + row as f32 * LEGEND_ROW_H;
+                    for index in indexes {
+                        let (kind, name, color) = &entries[*index];
+                        legend.push(build(x, y, *kind, name, *color));
+                        x += entry_widths[*index] + LEGEND_ITEM_GAP;
+                    }
                 }
             }
         }
@@ -1109,6 +1147,45 @@ pub fn compute(spec: &Spec, theme: &Theme) -> Result<ChartLayout, String> {
         shapes: Vec::new(),
         texts,
     })
+}
+
+/// 把 `count` 项按「每列最多 `max_rows` 行」切成若干列（返回每列的下标）。
+pub(crate) fn wrap_columns(count: usize, max_rows: usize) -> Vec<Vec<usize>> {
+    let max_rows = max_rows.max(1);
+    if count == 0 {
+        return Vec::new();
+    }
+    let columns = count.div_ceil(max_rows);
+    // 均分：列数定了就把项摊平，避免最后一列只剩一项
+    let per_column = count.div_ceil(columns);
+    (0..columns)
+        .map(|column| {
+            let start = column * per_column;
+            let end = ((column + 1) * per_column).min(count);
+            (start..end).collect()
+        })
+        .filter(|column: &Vec<usize>| !column.is_empty())
+        .collect()
+}
+
+/// 贪心折行：每项宽度加 `gap`，超过 `available` 就换行（返回每行的下标）。
+pub(crate) fn wrap_rows(widths: &[f32], available: f32, gap: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut used = 0.0_f32;
+    for (index, width) in widths.iter().enumerate() {
+        let need = width + gap;
+        if !current.is_empty() && used + need > available && available > 0.0 {
+            rows.push(std::mem::take(&mut current));
+            used = 0.0;
+        }
+        current.push(index);
+        used += need;
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
 }
 
 /// 把序列换算到数据空间（类目轴用索引，数值轴用数值或坐标对）。
@@ -1367,6 +1444,110 @@ mod tests {
         let layout = layout_of("xychart\nbar \"营收\" [1, 2]\nline [3, 4]\nlegend right\n");
         assert_eq!(layout.legend.len(), 1);
         assert_eq!(layout.legend[0].label.text, "营收");
+    }
+
+    #[test]
+    fn right_legend_wraps_into_columns() {
+        // 14 条序列：单列排到 14 行会顶出画布，应折成两列
+        let names: Vec<String> = (0..14).map(|index| format!("序列{index}")).collect();
+        let mut source = String::from("xychart\nx-axis [A, B]\ny-axis 0 --> 10\n");
+        for (index, name) in names.iter().enumerate() {
+            source.push_str(&format!("line \"{name}\" [{index}, {}]\n", index + 1));
+        }
+        source.push_str("legend right\n");
+        let layout = layout_of(&source);
+        assert_eq!(layout.legend.len(), 14, "14 项都要有图例");
+        // 第一列最多 10 行，剩下的另起一列（x 更大）
+        let first_column_x = layout.legend[0].marker.x;
+        let columns: Vec<f32> = layout
+            .legend
+            .iter()
+            .map(|item| item.marker.x)
+            .collect();
+        let distinct: std::collections::BTreeSet<u32> =
+            columns.iter().map(|x| x.round() as u32).collect();
+        assert_eq!(distinct.len(), 2, "应恰好分成两列：{distinct:?}");
+        let second_x = *distinct.iter().max().unwrap() as f32;
+        assert!(second_x > first_column_x, "第二列应在右侧");
+        // 每列的高度不超过 10 行
+        let rows_in_first = layout
+            .legend
+            .iter()
+            .filter(|item| (item.marker.x - first_column_x).abs() < 0.5)
+            .count();
+        assert_eq!(rows_in_first, 7, "均分成两列，每列 7 项");
+        // 画布宽度要把两列都装下
+        assert!(
+            layout.width > second_x + 40.0,
+            "画布 {} 应容纳第二列 {}",
+            layout.width,
+            second_x
+        );
+    }
+
+    #[test]
+    fn bottom_legend_wraps_into_rows() {
+        let names: Vec<String> = (0..12)
+            .map(|index| format!("很长的序列名字{index}"))
+            .collect();
+        let mut source = String::from("xychart\nx-axis [A, B]\ny-axis 0 --> 10\n");
+        for (index, name) in names.iter().enumerate() {
+            source.push_str(&format!("line \"{name}\" [{index}, {}]\n", index + 1));
+        }
+        source.push_str("legend bottom\n");
+        let layout = layout_of(&source);
+        assert_eq!(layout.legend.len(), 12);
+        // 至少要两行：同一行内的 y 相同，行与行之间 y 递增
+        let ys: std::collections::BTreeSet<u32> = layout
+            .legend
+            .iter()
+            .map(|item| item.marker.y.round() as u32)
+            .collect();
+        assert!(ys.len() >= 2, "应折成多行，实际 {ys:?}");
+        // 所有图例都在画布内
+        for item in &layout.legend {
+            assert!(
+                item.label.y <= layout.height,
+                "图例超出画布底部：{} > {}",
+                item.label.y,
+                layout.height
+            );
+        }
+    }
+
+    #[test]
+    fn polar_legend_wraps_into_columns() {
+        let slices: Vec<String> = (0..15).map(|index| format!("类别{index}: 1")).collect();
+        let source = format!("pie \"多片\" [{}]\nlegend right\n", slices.join(", "));
+        let spec = super::super::syntax::parse(&source).expect("应能解析");
+        let layout = super::super::compute_layout(&spec, &Theme::default()).expect("应能布局");
+        assert_eq!(layout.legend.len(), 15, "15 片都要有图例");
+        let xs: std::collections::BTreeSet<u32> = layout
+            .legend
+            .iter()
+            .map(|item| item.marker.x.round() as u32)
+            .collect();
+        assert_eq!(xs.len(), 2, "应折成两列：{xs:?}");
+        for item in &layout.legend {
+            assert!(
+                item.label.y <= layout.height,
+                "图例超出画布底部：{} > {}",
+                item.label.y,
+                layout.height
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_helpers_behave() {
+        assert_eq!(wrap_columns(0, 10), Vec::<Vec<usize>>::new());
+        assert_eq!(wrap_columns(3, 10), vec![vec![0, 1, 2]]);
+        assert_eq!(wrap_columns(14, 10), vec![vec![0, 1, 2, 3, 4, 5, 6], vec![7, 8, 9, 10, 11, 12, 13]]);
+        assert_eq!(
+            wrap_rows(&[100.0, 100.0, 100.0], 250.0, 16.0),
+            vec![vec![0, 1], vec![2]]
+        );
+        assert_eq!(wrap_rows(&[], 100.0, 1.0), Vec::<Vec<usize>>::new());
     }
 
     #[test]
